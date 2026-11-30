@@ -3,10 +3,11 @@
 // `hc get` once per terminal (a live terminal's PID never changes). Icons and tiles follow Herdr's program table.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { appHome, exec, focused, hc, layout, panes, props, run, spaces, terminals, theme } from "herdr";
-import { SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, bytes, cpuOf, filterTree, jumpOf, parseSample, sortTree, ticksOf, visibleRows, withAges } from "./res.js";
+import { appHome, exec, focused, hc, layout, panes, props, run, spaces, terminals, theme, window } from "herdr";
+import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, bytes, cpuOf, filterTree, jumpOf, parseSample, parseWindowsSample, sortTree, ticksOf, visibleRows, withAges } from "./res.js";
 
 const EVERY_MS = 3000;
+const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
 const INDENT = 14;
 const SORT_KEYS = [["mem", "Memory"], ["cpu", "CPU"], ["age", "Age"], ["name", "Name"]];
 const GROUPS = [["sessions", "Sessions"], ["services", "Services"], ["detached", "Detached"]];
@@ -64,7 +65,8 @@ export default class Resources extends View {
   }
 
   tick(cx) {
-    if (this.busy || !shown()) return;
+    const win = window()?.platform === "windows";
+    if (this.busy || !shown() || (win && Date.now() - this.prevAt < WIN_EVERY_MS)) return;
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
@@ -76,8 +78,10 @@ export default class Resources extends View {
             if (pid) this.pids.set(t.address, pid);
           } catch { /* gone between ls and get: next tick */ }
         }));
-        const r = await exec("sh", ["-c", SAMPLE_SCRIPT], { timeout: 10000 });
-        const now = Date.now(), sample = parseSample(r.stdout);
+        const r = win
+          ? await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_SAMPLE_SCRIPT], { timeout: 10000 })
+          : await exec("sh", ["-c", SAMPLE_SCRIPT], { timeout: 10000 });
+        const now = Date.now(), sample = win ? parseWindowsSample(r.stdout) : parseSample(r.stdout);
         this.cpu = cpuOf(this.prevTicks, sample.procs, now - this.prevAt, sample.sys.hz);
         this.prevTicks = ticksOf(sample.procs);
         this.prevAt = now;

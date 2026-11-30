@@ -1,5 +1,5 @@
 // What the Resources tree shows, with no Herdr or GPUI in it, so tests can run it.
-// shortcut: Linux only (/proc), local terminals only; remote machines need exec({ on }) per machine.
+// shortcut: local terminals only; remote machines need exec({ on }) per machine.
 
 /** The one shell command a refresh runs: every process's stat line, then pid + full command line, then memory and cores. */
 export const SAMPLE_SCRIPT =
@@ -50,6 +50,30 @@ export function parseSample(text) {
     });
   }
   return { procs, sys: { memTotal: kb("MemTotal"), memAvail: kb("MemAvailable"), cores, hz, uid } };
+}
+
+/** Windows has no /proc: one Windows PowerShell call gives every process as [pid, ppid, name, cmdline, rss, cpu100ns, threads, ageS, mine]. */
+export const WIN_SAMPLE_SCRIPT =
+  "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $now=Get-Date; " +
+  "$os=Get-CimInstance Win32_OperatingSystem; $me=(Get-Process -Id $PID).SessionId; " +
+  "@{ sys=@{ memTotal=[double]$os.TotalVisibleMemorySize*1024; memAvail=[double]$os.FreePhysicalMemory*1024; cores=[Environment]::ProcessorCount }; " +
+  "procs=@(Get-CimInstance Win32_Process | ForEach-Object { ,@($_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine, [double]$_.WorkingSetSize, " +
+  "[double]($_.KernelModeTime + $_.UserModeTime), $_.ThreadCount, $(if ($_.CreationDate) { ($now - $_.CreationDate).TotalSeconds } else { 0 }), ($_.SessionId -eq $me)) }) } " +
+  "| ConvertTo-Json -Compress -Depth 4";
+
+/** Parses WIN_SAMPLE_SCRIPT output into the same shape as parseSample. CPU time is in 100 ns units, so hz is 1e7. */
+export function parseWindowsSample(text) {
+  const { sys = {}, procs: rows = [] } = JSON.parse(text);
+  const exe = (s) => s.replace(/\.exe$/i, "");
+  const procs = new Map();
+  // ConvertTo-Json flattens a one-process list to a bare row; never happens on a live machine, but stay safe.
+  for (const [pid, ppid, name, cmd, rss, ticks, threads, ageS, mine] of Array.isArray(rows[0]) ? rows : [rows]) {
+    if (!pid) continue;
+    // Forward slashes and no ".exe", so kindOf reads "C:\x\bun.exe run a.ts" like "/x/bun run a.ts".
+    const args = (cmd ?? "").replace(/"/g, "").replace(/\\/g, "/").replace(/\.exe\b/gi, "");
+    procs.set(pid, { pid, comm: exe(name ?? ""), ppid, ticks, threads, ageS: Math.max(0, ageS), mine: Boolean(mine), unit: "", rss, args });
+  }
+  return { procs, sys: { memTotal: sys.memTotal ?? 0, memAvail: sys.memAvail ?? 0, cores: sys.cores ?? 1, hz: 1e7, uid: -1 } };
 }
 
 /** Live CPU % of one core per pid, from two samples' tick counts. A pid not in `prev` (new, or first look) gets 0. */
