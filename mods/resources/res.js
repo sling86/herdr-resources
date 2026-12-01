@@ -193,6 +193,30 @@ export function childrenOf(procs) {
 const byMem = (a, b) => b.mem - a.mem || a.label.localeCompare(b.label);
 const total = (nodes) => nodes.reduce((acc, n) => ({ mem: acc.mem + n.mem, cpu: acc.cpu + n.cpu }), { mem: 0, cpu: 0 });
 
+/** Core owns membership. The app snapshot supplies display metadata and can lag behind removals. */
+export async function refreshTerminals(read, app, details) {
+  const result = await read(["ls", "--json"]);
+  if (result.code !== 0) throw new Error(result.stderr || "hc ls failed");
+  const live = JSON.parse(result.stdout).terminals.filter((t) => t.state === "live" && !t.address.includes("/"));
+  const addresses = new Set(live.map((t) => t.address));
+  const display = new Map(app.map((t) => [t.address, t]));
+  for (const address of details.keys()) if (!addresses.has(address)) details.delete(address);
+  return (await Promise.all(live.map(async (t) => {
+    let detail = details.get(t.address);
+    if (!detail) {
+      try {
+        const result = await read(["get", t.address, "--json"]);
+        if (result.code !== 0) return null;
+        const { state, pid, created_ms, labels, parent, name } = JSON.parse(result.stdout);
+        if (state !== "live" || !pid) return null;
+        detail = { pid, created_ms, labels, parent, name };
+        details.set(t.address, detail);
+      } catch { return null; } // A terminal can exit between ls and get.
+    }
+    return { ...display.get(t.address), ...detail, ...t };
+  }))).filter(Boolean);
+}
+
 /**
  * Siblings of the same type (2 or more) fold into one group node with their totals, so the tree reads
  * "MCP ×6" before the six servers. Everything still drills down to single processes.

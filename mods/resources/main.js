@@ -1,10 +1,10 @@
 // Resources: memory and CPU by space › tab › terminal › process, drilling down to single processes.
-// One local shell call (SAMPLE_SCRIPT) every few seconds, and only while shown. Terminal PIDs come from
-// `hc get` once per terminal (a live terminal's PID never changes). Icons and tiles follow Herdr's program table.
+// Sample local processes and core's live terminal list every few seconds. Terminal details come from
+// `hc get` once per live terminal. Icons and tiles follow Herdr's program table.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { appHome, exec, focused, hc, layout, panes, props, run, spaces, terminals, theme, window } from "herdr";
-import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, bytes, cpuOf, filterTree, jumpOf, parseSample, parseWindowsSample, sortTree, ticksOf, visibleRows, withAges } from "./res.js";
+import { appHome, exec, focused, layout, panes, props, run, spaces, terminals, theme, window } from "herdr";
+import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, bytes, cpuOf, filterTree, jumpOf, parseSample, parseWindowsSample, refreshTerminals, sortTree, ticksOf, visibleRows, withAges } from "./res.js";
 
 const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
@@ -31,7 +31,7 @@ function shown() {
 
 export default class Resources extends View {
   init(_props, cx) {
-    this.pids = new Map();        // address → pid
+    this.details = new Map();     // address → PID and creation time from hc get
     this.icons = new Set();       // icons/<key>.svg that exist
     this.coloured = new Set();    // of those, the full-colour ones (drawn as pictures, not tinted)
     this.expanded = new Set();
@@ -70,27 +70,25 @@ export default class Resources extends View {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const live = terminals().filter((t) => t.state === "live" && !t.address.includes("/"));
-        const missing = live.filter((t) => !t.pid && !this.pids.has(t.address));
-        await Promise.all(missing.map(async (t) => {
-          try {
-            const pid = JSON.parse((await hc(["get", t.address, "--json"])).stdout)?.pid;
-            if (pid) this.pids.set(t.address, pid);
-          } catch { /* gone between ls and get: next tick */ }
-        }));
+        const list = await refreshTerminals((args) => exec("hc", args, { timeout: 5000 }), terminals(), this.details);
         const r = win
           ? await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_SAMPLE_SCRIPT], { timeout: 10000 })
           : await exec("sh", ["-c", SAMPLE_SCRIPT], { timeout: 10000 });
+        if (r.code !== 0) throw new Error(r.stderr || "Process sample failed");
         const now = Date.now(), sample = win ? parseWindowsSample(r.stdout) : parseSample(r.stdout);
         this.cpu = cpuOf(this.prevTicks, sample.procs, now - this.prevAt, sample.sys.hz);
         this.prevTicks = ticksOf(sample.procs);
         this.prevAt = now;
         this.sample = sample;
+        this.list = list;
         this.seq = (this.seq ?? 0) + 1;
-        for (const [address, pid] of this.pids) if (!sample.procs.has(pid)) this.pids.delete(address);
         this.error = null;
       } catch (e) {
         this.error = String(e?.message ?? e);
+        this.sample = null;
+        this.prevTicks = null;
+        this.full = [];
+        this.viewKey = null;
       }
       this.busy = false;
       cx.notify();
@@ -173,11 +171,9 @@ export default class Resources extends View {
 
   render(cx) {
     const t = theme();
-    const list = terminals().map((x) => ({ ...x, pid: x.pid ?? this.pids.get(x.address) }));
-    // Building and sorting the tree is the costly part under QuickJS, so it happens once per sample (3 s) and
-    // again only when the view settings change, not on every redraw (terminals() changes redraw often).
+    // Build once per sample. Redraws can happen more often when Herdr updates its terminal metadata.
     if (this.sample && this.builtSeq !== this.seq) {
-      this.full = withAges(buildTree(list, this.sample.procs, this.cpu, spaces()));
+      this.full = withAges(buildTree(this.list, this.sample.procs, this.cpu, spaces()));
       this.builtSeq = this.seq;
       this.viewKey = null;
     }
