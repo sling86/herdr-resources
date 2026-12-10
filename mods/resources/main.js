@@ -94,12 +94,14 @@ export default class Resources extends View {
         this.prevTicks = ticksOf(sample.procs);
         this.prevAt = now;
         this.sample = sample;
-        this.list = list;
+        // Built here, not in render: a draw that takes too long is cut off, and three machines' trees do.
+        this.tree = withAges(buildTree(list, sample.procs, this.cpu, spaces(), now));
         this.seq = (this.seq ?? 0) + 1;
         this.error = null;
       } catch (e) {
         this.error = String(e?.message ?? e);
         this.sample = null;
+        this.tree = [];
         this.prevTicks = null;
         this.seq = (this.seq ?? 0) + 1; // rebuild without this computer's rows
       }
@@ -132,9 +134,9 @@ export default class Resources extends View {
             const { sample, win } = await this.sampleOn(name, m.win);
             m.cpu = cpuOf(m.prevTicks, sample.procs, started - m.prevAt, sample.sys.hz);
             m.prevTicks = ticksOf(sample.procs);
-            Object.assign(m, { sample, win, list, error: null });
+            Object.assign(m, { sample, win, error: null, tree: withAges(tagMachine(buildTree(list, sample.procs, m.cpu, spaces(), started, name), name)) });
           } catch (e) {
-            Object.assign(m, { error: String(e?.message ?? e).slice(0, 120), sample: null, prevTicks: null });
+            Object.assign(m, { error: String(e?.message ?? e).slice(0, 120), sample: null, tree: [], prevTicks: null });
           }
           m.prevAt = started;
           m.busy = false;
@@ -221,13 +223,9 @@ export default class Resources extends View {
 
   render(cx) {
     const t = theme();
-    // Build once per sample. Redraws can happen more often when Herdr updates its terminal metadata.
+    // The trees are built when a sample lands; this only joins them.
     if (this.builtSeq !== this.seq) {
-      const now = Date.now(), all = spaces();
-      this.full = withAges([
-        ...(this.sample ? buildTree(this.list, this.sample.procs, this.cpu, all, now) : []),
-        ...[...this.far].flatMap(([name, m]) => (m.sample ? tagMachine(buildTree(m.list, m.sample.procs, m.cpu, all, now, name), name) : [])),
-      ]);
+      this.full = [...(this.tree ?? []), ...[...this.far.values()].flatMap((m) => m.tree ?? [])];
       this.builtSeq = this.seq;
       this.viewKey = null;
     }
