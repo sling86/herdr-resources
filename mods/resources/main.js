@@ -1,13 +1,14 @@
 // Resources: memory and CPU by space › tab › terminal › process, drilling down to single processes.
-// Sample local processes and core's live terminal list every few seconds. Terminal details come from
+// Sample processes here and on each ssh machine that has live terminals, with core's live terminal list. Terminal details come from
 // `hc get` once per live terminal. Icons and tiles follow Herdr's program table.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { appHome, exec, focused, layout, panes, props, run, spaces, terminals, theme, window } from "herdr";
-import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, bytes, cpuOf, filterTree, jumpOf, parseSample, parseWindowsSample, refreshTerminals, sortTree, ticksOf, visibleRows, withAges } from "./res.js";
+import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, bytes, cpuOf, filterTree, groupOf, jumpOf, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges } from "./res.js";
 
 const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
+const FAR_EVERY_MS = 10000; // a sample over ssh is a few hundred KB each time
 const INDENT = 14;
 const SORT_KEYS = [["mem", "Memory"], ["cpu", "CPU"], ["age", "Age"], ["name", "Name"]];
 const GROUPS = [["sessions", "Sessions"], ["services", "Services"], ["detached", "Detached"]];
@@ -32,6 +33,7 @@ function shown() {
 export default class Resources extends View {
   init(_props, cx) {
     this.details = new Map();     // address → PID and creation time from hc get
+    this.far = new Map();         // ssh machine → { details, sample, cpu, list, prevTicks, prevAt, win, busy, error }
     this.icons = new Set();       // icons/<key>.svg that exist
     this.coloured = new Set();    // of those, the full-colour ones (drawn as pictures, not tinted)
     this.expanded = new Set();
@@ -64,18 +66,30 @@ export default class Resources extends View {
     cx.timer.every(EVERY_MS, (cx) => this.tick(cx));
   }
 
+  /** One machine's process sample. `win`: true, false, or undefined to find out (sh first, then PowerShell). */
+  async sampleOn(on, win) {
+    const opts = { timeout: 10000, ...(on ? { on } : {}) };
+    if (win !== true) {
+      const r = await exec("sh", ["-c", SAMPLE_SCRIPT], opts).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (r.code === 0 && r.stdout.includes("<<sys>>")) return { sample: parseSample(r.stdout), win: false };
+      if (win === false) throw new Error(r.stderr || "Process sample failed");
+    }
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_SAMPLE_SCRIPT], opts);
+    if (r.code !== 0) throw new Error(r.stderr || "Process sample failed");
+    return { sample: parseWindowsSample(r.stdout), win: true };
+  }
+
   tick(cx) {
+    if (!shown()) return;
+    this.tickFar(cx);
     const win = window()?.platform === "windows";
-    if (this.busy || !shown() || (win && Date.now() - this.prevAt < WIN_EVERY_MS)) return;
+    if (this.busy || (win && Date.now() - this.prevAt < WIN_EVERY_MS)) return;
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
         const list = await refreshTerminals((args) => exec("hc", args, { timeout: 5000 }), terminals(), this.details);
-        const r = win
-          ? await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_SAMPLE_SCRIPT], { timeout: 10000 })
-          : await exec("sh", ["-c", SAMPLE_SCRIPT], { timeout: 10000 });
-        if (r.code !== 0) throw new Error(r.stderr || "Process sample failed");
-        const now = Date.now(), sample = win ? parseWindowsSample(r.stdout) : parseSample(r.stdout);
+        const { sample } = await this.sampleOn(null, win);
+        const now = Date.now();
         this.cpu = cpuOf(this.prevTicks, sample.procs, now - this.prevAt, sample.sys.hz);
         this.prevTicks = ticksOf(sample.procs);
         this.prevAt = now;
@@ -87,11 +101,47 @@ export default class Resources extends View {
         this.error = String(e?.message ?? e);
         this.sample = null;
         this.prevTicks = null;
-        this.full = [];
-        this.viewKey = null;
+        this.seq = (this.seq ?? 0) + 1; // rebuild without this computer's rows
       }
       this.busy = false;
       cx.notify();
+    });
+  }
+
+  // Each ssh machine is sampled on its own clock, so a slow or dead one never holds up this computer's rows.
+  tickFar(cx) {
+    if (this.farBusy) return;
+    this.farBusy = true;
+    cx.spawn(async (cx) => {
+      let names = [];
+      try {
+        const ls = await exec("hc", ["ls", "--json"], { timeout: 5000 });
+        names = ls.code === 0 ? remoteMachines(ls.stdout) : [...this.far.keys()];
+      } catch { names = [...this.far.keys()]; }
+      for (const gone of [...this.far.keys()].filter((m) => !names.includes(m))) { this.far.delete(gone); this.seq = (this.seq ?? 0) + 1; }
+      this.farBusy = false;
+      for (const name of names) {
+        const m = this.far.get(name) ?? { details: new Map(), prevAt: 0 };
+        this.far.set(name, m);
+        if (m.busy || Date.now() - m.prevAt < FAR_EVERY_MS) continue;
+        m.busy = true;
+        cx.spawn(async (cx) => {
+          const started = Date.now();
+          try {
+            const list = await refreshTerminals((args) => exec("hc", args, { timeout: 5000 }), terminals(), m.details, name);
+            const { sample, win } = await this.sampleOn(name, m.win);
+            m.cpu = cpuOf(m.prevTicks, sample.procs, started - m.prevAt, sample.sys.hz);
+            m.prevTicks = ticksOf(sample.procs);
+            Object.assign(m, { sample, win, list, error: null });
+          } catch (e) {
+            Object.assign(m, { error: String(e?.message ?? e).slice(0, 120), sample: null, prevTicks: null });
+          }
+          m.prevAt = started;
+          m.busy = false;
+          this.seq = (this.seq ?? 0) + 1;
+          cx.notify();
+        });
+      }
     });
   }
 
@@ -172,8 +222,12 @@ export default class Resources extends View {
   render(cx) {
     const t = theme();
     // Build once per sample. Redraws can happen more often when Herdr updates its terminal metadata.
-    if (this.sample && this.builtSeq !== this.seq) {
-      this.full = withAges(buildTree(this.list, this.sample.procs, this.cpu, spaces()));
+    if (this.builtSeq !== this.seq) {
+      const now = Date.now(), all = spaces();
+      this.full = withAges([
+        ...(this.sample ? buildTree(this.list, this.sample.procs, this.cpu, all, now) : []),
+        ...[...this.far].flatMap(([name, m]) => (m.sample ? tagMachine(buildTree(m.list, m.sample.procs, m.cpu, all, now, name), name) : [])),
+      ]);
       this.builtSeq = this.seq;
       this.viewKey = null;
     }
@@ -194,7 +248,7 @@ export default class Resources extends View {
     const rows = visibleRows(tree, query ? new Set([...this.expanded, ...open]) : this.expanded);
     const memMax = Math.max(0, ...tree.map((n) => n.mem));
     const paneTerms = new Set(panes().map((p) => p.terminal).filter(Boolean));
-    const sessions = full.filter((n) => n.id !== "space:services" && n.id !== "space:detached");
+    const sessions = full.filter((n) => groupOf(n) === "sessions");
     const sum = sessions.reduce((a, n) => ({ mem: a.mem + n.mem, cpu: a.cpu + n.cpu }), { mem: 0, cpu: 0 });
     const sys = this.sample?.sys;
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
@@ -219,7 +273,10 @@ export default class Resources extends View {
       .when(Boolean(sys), (el) => el.child(h_flex().flex_none().px(12).py(6).gap(10).items_center().border_b(1).border_color(t.border)
         .child(div().text_size(11).text_color(t.muted).child(`Sessions ${bytes(sum.mem)} · ${Math.round(sum.cpu)}% CPU`))
         .child(div().flex_1())
-        .child(div().text_size(11).text_color(t.dim).child(`Machine ${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · ${sys.cores} cores`))))
+        .child(div().text_size(11).text_color(t.dim).child(`This computer ${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · ${sys.cores} cores`))))
+      .when(this.far.size > 0, (el) => el.child(h_flex().flex_none().px(12).py(5).gap(12).flex_wrap().border_b(1).border_color(t.border)
+        .children([...this.far].map(([name, m]) => div().text_size(11).text_color(m.error ? t.blocked : t.dim)
+          .child(m.error ? `${name}: ${m.error}` : m.sample ? `${name} ${bytes(m.sample.sys.memTotal - m.sample.sys.memAvail)} of ${bytes(m.sample.sys.memTotal)} · ${m.sample.sys.cores} cores` : `${name}: reading…`)))))
       .child(v_flex().flex_none().px(10).py(6).gap(6).border_b(1).border_color(t.border)
         .child(h_flex().gap(6).items_center()
           .child(div().id("res-search").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border(1).border_color(query ? t.accent : t.border).bg(t.raised).cursor_text()
@@ -241,7 +298,7 @@ export default class Resources extends View {
         .child(heading("age", "Age", (d) => d.w(36).flex_none().justify_end()))))
       .child(rows.length
         ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.map((r) => this.row(r, t, memMax, paneTerms)))
-        : div().flex_1().p(14).text_size(12.5).text_color(t.muted).child(this.error ? `Couldn't read processes: ${this.error}` : !this.sample ? "Reading processes…" : query || this.big || this.groups.size < GROUPS.length ? "Nothing matches." : "No local terminals."))
+        : div().flex_1().p(14).text_size(12.5).text_color(t.muted).child(this.error ? `Couldn't read processes: ${this.error}` : !this.sample && !full.length ? "Reading processes…" : query || this.big || this.groups.size < GROUPS.length ? "Nothing matches." : "No terminals."))
       .child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)
         .child("CPU is % of one core. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
   }

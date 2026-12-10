@@ -1,5 +1,5 @@
 // What the Resources tree shows, with no Herdr or GPUI in it, so tests can run it.
-// shortcut: local terminals only; remote machines need exec({ on }) per machine.
+// One machine at a time: the caller samples each machine and builds its tree, then tagMachine() keeps their ids apart.
 
 /** The one shell command a refresh runs: every process's stat line, then pid + full command line, then memory and cores. */
 export const SAMPLE_SCRIPT =
@@ -193,11 +193,17 @@ export function childrenOf(procs) {
 const byMem = (a, b) => b.mem - a.mem || a.label.localeCompare(b.label);
 const total = (nodes) => nodes.reduce((acc, n) => ({ mem: acc.mem + n.mem, cpu: acc.cpu + n.cpu }), { mem: 0, cpu: 0 });
 
+/** The machine an hc address is on ("tm-work/t7" -> "tm-work"), null for this computer. */
+export const machineOf = (address) => (address.includes("/") ? address.slice(0, address.indexOf("/")) : null);
+
+/** The other machines that have live terminals, from `hc ls --json`'s output. */
+export const remoteMachines = (lsJson) => [...new Set(JSON.parse(lsJson).terminals.filter((t) => t.state === "live").map((t) => machineOf(t.address)).filter(Boolean))].sort();
+
 /** Core owns membership. The app snapshot supplies display metadata and can lag behind removals. */
-export async function refreshTerminals(read, app, details) {
+export async function refreshTerminals(read, app, details, machine = null) {
   const result = await read(["ls", "--json"]);
   if (result.code !== 0) throw new Error(result.stderr || "hc ls failed");
-  const live = JSON.parse(result.stdout).terminals.filter((t) => t.state === "live" && !t.address.includes("/"));
+  const live = JSON.parse(result.stdout).terminals.filter((t) => t.state === "live" && machineOf(t.address) === machine);
   const addresses = new Set(live.map((t) => t.address));
   const display = new Map(app.map((t) => [t.address, t]));
   for (const address of details.keys()) if (!addresses.has(address)) details.delete(address);
@@ -259,27 +265,30 @@ function procNode(pid, procs, kids, cpu, seen = new Set()) {
  * The whole tree: space › tab › terminal › its processes, every level carrying the totals of what's under it.
  * `terminals`: live hc terminals with `pid` filled in. `spaces`: Herdr's spaces() (for names).
  * Terminals with no Herdr space (hidden `hc run --bg` ones) go under "Background". Workers nest under their parent terminal.
+ * `machine`: the machine these terminals and processes are on (null here). Its labels hold that machine's own ids;
+ * the app's spaces() and addresses carry a `<machine>/` prefix, so ids are prefixed to match.
  */
-export function buildTree(terminals, procs, cpu, spaces = [], now = Date.now()) {
-  const tree = sessionTree(terminals, procs, cpu, spaces, now);
+export function buildTree(terminals, procs, cpu, spaces = [], now = Date.now(), machine = null) {
+  const tree = sessionTree(terminals, procs, cpu, spaces, now, machine);
   const inTerminals = new Set(terminals.map((t) => t.pid).filter(Boolean));
   return [...tree, ...detached(procs, cpu, inTerminals)];
 }
 
-function sessionTree(terminals, procs, cpu, spaces, now) {
+function sessionTree(terminals, procs, cpu, spaces, now, machine) {
+  const far = (id) => (machine && id && !id.includes("/") ? `${machine}/${id}` : id);
   const kids = childrenOf(procs);
   const spaceById = new Map(spaces.map((s) => [s.id, s]));
   const tabName = new Map(spaces.flatMap((s) => (s.tabs ?? []).map((t) => [t.id, t.name])));
   const terms = new Map();
   for (const t of terminals) {
-    if (t.state !== "live" || !t.pid || t.address.includes("/")) continue;
+    if (t.state !== "live" || !t.pid || machineOf(t.address) !== machine) continue; // another machine's pids mean nothing here
     const proc = procNode(t.pid, procs, kids, cpu);
     if (proc) terms.set(t.address, { t, proc, workers: [] });
   }
   // A worker sits under the terminal that started it (hc `parent`), as Herdr's agent list shows it,
   // not as a session of its own in the worker's space. A parent that has gone leaves it a root.
   // `hc-pane run` panes (dev servers a worker opened) carry no hc parent, only the `hc-pane.owner` label.
-  const parentOf = (t) => t.parent ?? t.labels?.["hc-pane.owner"];
+  const parentOf = (t) => far(t.parent ?? t.labels?.["hc-pane.owner"]);
   const under = (a, p) => { for (let x = p; x; x = parentOf(terms.get(x)?.t ?? {})) if (x === a) return true; return false; };
   for (const [address, e] of terms) {
     const p = parentOf(e.t);
@@ -302,8 +311,8 @@ function sessionTree(terminals, procs, cpu, spaces, now) {
   for (const [address, { t }] of terms) {
     const p = parentOf(t);
     if (p && terms.has(p) && !under(address, p)) continue;
-    const spaceId = t.labels?.["herdr.space"] ?? "background";
-    const tabId = t.labels?.["herdr.tab"] ?? "background";
+    const spaceId = far(t.labels?.["herdr.space"]) ?? "background";
+    const tabId = far(t.labels?.["herdr.tab"]) ?? "background";
     const tabs = bySpace.get(spaceId) ?? new Map();
     push(tabs, tabId, node(address));
     bySpace.set(spaceId, tabs);
@@ -320,6 +329,23 @@ function sessionTree(terminals, procs, cpu, spaces, now) {
       sub: s?.machine ?? "", status: s?.status ?? null, ...total(tabNodes), children: tabNodes.length === 1 ? tabNodes[0].children : tabNodes,
     };
   }).sort(byMem);
+}
+
+/** Which top-level filter group a row is in: "services", "detached" or "sessions". */
+export const groupOf = (n) => n.group ?? (n.id === "space:services" ? "services" : n.id === "space:detached" ? "detached" : "sessions");
+
+/**
+ * Marks one machine's tree as that machine's: every id gets the machine in front (pids and "Background" repeat
+ * across machines), and the top rows say which machine they are. Returns the same tree.
+ */
+export function tagMachine(tree, machine) {
+  const walk = (n) => { n.id = `${machine}|${n.id}`; for (const c of n.children ?? []) walk(c); };
+  for (const n of tree) {
+    n.group = groupOf(n);
+    walk(n);
+    if (n.group !== "sessions" || !n.spaceId) n.label = `${n.label} · ${machine}`;
+  }
+  return tree;
 }
 
 /** The rows to draw: depth-first, only under expanded nodes. */
@@ -383,7 +409,7 @@ const SORTS = {
 export function sortTree(tree, key, reverse = false, top = true) {
   const base = SORTS[key] ?? SORTS.mem;
   const cmp = reverse ? (a, b) => base(b, a) : base;
-  const last = (n) => (top && (n.id === "space:services" || n.id === "space:detached") ? 1 : 0);
+  const last = (n) => (top && groupOf(n) !== "sessions" ? 1 : 0);
   return tree.map((n) => (n.children?.length ? { ...n, children: sortTree(n.children, key, reverse, false) } : n))
     .sort((a, b) => last(a) - last(b) || cmp(a, b));
 }
@@ -399,7 +425,6 @@ const hay = (n) => [n.label, n.sub, n.args, n.address, n.pid].filter((x) => x !=
 export function filterTree(tree, { groups, minMem = 0, query = "" } = {}) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const open = new Set();
-  const groupOf = (n) => (n.id === "space:services" ? "services" : n.id === "space:detached" ? "detached" : "sessions");
   const small = (n) => (n.kind === "proc" || n.kind === "term" || n.kind === "group") && n.mem < minMem;
   const walk = (nodes) => nodes.flatMap((n) => {
     if (small(n)) return [];
