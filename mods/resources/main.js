@@ -4,7 +4,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { appHome, exec, focused, layout, panes, props, run, spaces, terminals, theme, window } from "herdr";
-import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, bytes, cpuOf, filterTree, groupOf, jumpOf, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges } from "./res.js";
+import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, filterTree, groupOf, jumpOf, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges } from "./res.js";
 
 const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
@@ -164,7 +164,7 @@ export default class Resources extends View {
       return box(g?.tile ?? t.raised).when(Boolean(g?.icon), (el) =>
         el.child(g.tint ? svg(g.icon).size(11).text_color(g.color ?? "#ffffff") : image(g.icon).size(11)));
     }
-    if (n.kind === "space" || n.kind === "tab") {
+    if (n.kind === "machine" || n.kind === "space" || n.kind === "tab") {
       return box(t.raised).child(svg(n.kind === "space" ? "mods/resources/space.svg" : "mods/resources/tab.svg").size(11).text_color(t.muted));
     }
     const key = n.type === "mcp" ? "mcp" : n.key;
@@ -225,14 +225,19 @@ export default class Resources extends View {
     const t = theme();
     // The trees are built when a sample lands; this only joins them.
     if (this.builtSeq !== this.seq) {
-      this.full = [...(this.tree ?? []), ...[...this.far.values()].flatMap((m) => m.tree ?? [])];
+      // With ssh machines about, each machine is a parent row; alone, this computer's rows stay at the top level.
+      const used = (sys) => `${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · ${sys.cores} cores`;
+      this.full = this.far.size === 0 ? this.tree ?? [] : byMachine([
+        { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys) : this.error ?? "reading…", tree: this.tree ?? [] },
+        ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys) : "reading…"), tree: m.tree ?? [] })),
+      ]);
       this.builtSeq = this.seq;
       this.viewKey = null;
     }
     const full = this.full ?? [];
     if (this.firstTree && full.length) {
       this.firstTree = false;
-      for (const s of full) this.expanded.add(s.id); // spaces open, the rest closed
+      for (const s of full) this.expanded.add(s.id); // machines (or, alone, spaces) open, the rest closed
     }
     const query = this.search.value().trim();
     const key = JSON.stringify([this.sort, this.reverse, [...this.groups], this.big, query]);
@@ -246,7 +251,7 @@ export default class Resources extends View {
     const rows = visibleRows(tree, query ? new Set([...this.expanded, ...open]) : this.expanded);
     const memMax = Math.max(0, ...tree.map((n) => n.mem));
     const paneTerms = new Set(panes().map((p) => p.terminal).filter(Boolean));
-    const sessions = full.filter((n) => groupOf(n) === "sessions");
+    const sessions = full.flatMap((n) => (n.kind === "machine" ? n.children : [n])).filter((n) => groupOf(n) === "sessions");
     const sum = sessions.reduce((a, n) => ({ mem: a.mem + n.mem, cpu: a.cpu + n.cpu }), { mem: 0, cpu: 0 });
     const sys = this.sample?.sys;
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
@@ -272,9 +277,6 @@ export default class Resources extends View {
         .child(div().text_size(11).text_color(t.muted).child(`Sessions ${bytes(sum.mem)} · ${Math.round(sum.cpu)}% CPU`))
         .child(div().flex_1())
         .child(div().text_size(11).text_color(t.dim).child(`This computer ${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · ${sys.cores} cores`))))
-      .when(this.far.size > 0, (el) => el.child(h_flex().flex_none().px(12).py(5).gap(12).flex_wrap().border_b(1).border_color(t.border)
-        .children([...this.far].map(([name, m]) => div().text_size(11).text_color(m.error ? t.blocked : t.dim)
-          .child(m.error ? `${name}: ${m.error}` : m.sample ? `${name} ${bytes(m.sample.sys.memTotal - m.sample.sys.memAvail)} of ${bytes(m.sample.sys.memTotal)} · ${m.sample.sys.cores} cores` : `${name}: reading…`)))))
       .child(v_flex().flex_none().px(10).py(6).gap(6).border_b(1).border_color(t.border)
         .child(h_flex().gap(6).items_center()
           .child(div().id("res-search").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border(1).border_color(query ? t.accent : t.border).bg(t.raised).cursor_text()

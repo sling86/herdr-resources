@@ -336,17 +336,25 @@ export const groupOf = (n) => n.group ?? (n.id === "space:services" ? "services"
 
 /**
  * Marks one machine's tree as that machine's: every id gets the machine in front (pids and "Background" repeat
- * across machines), and the top rows say which machine they are. Returns the same tree.
+ * across machines). Returns the same tree.
  */
 export function tagMachine(tree, machine) {
   const walk = (n) => { n.id = `${machine}|${n.id}`; for (const c of n.children ?? []) walk(c); };
   for (const n of tree) {
     n.group = groupOf(n);
     walk(n);
-    if (n.group !== "sessions" || !n.spaceId) n.label = `${n.label} · ${machine}`;
   }
   return tree;
 }
+
+/**
+ * One parent row per machine, over that machine's tree. `parts`: [{ name, label, sub, tree }], this computer first.
+ * A machine that could not be read still gets its row, with the error as `sub` and nothing under it.
+ */
+export const byMachine = (parts) => parts.map(({ name, label, sub, tree }) => ({
+  id: `machine:${name ?? ""}`, kind: "machine", label, sub, status: null, ...total(tree),
+  ageS: Math.max(0, ...tree.map((n) => n.ageS ?? 0)), children: tree,
+}));
 
 /** The rows to draw: depth-first, only under expanded nodes. */
 export function visibleRows(tree, expanded, depth = 0, out = []) {
@@ -410,7 +418,8 @@ export function sortTree(tree, key, reverse = false, top = true) {
   const base = SORTS[key] ?? SORTS.mem;
   const cmp = reverse ? (a, b) => base(b, a) : base;
   const last = (n) => (top && groupOf(n) !== "sessions" ? 1 : 0);
-  return tree.map((n) => (n.children?.length ? { ...n, children: sortTree(n.children, key, reverse, false) } : n))
+  // A machine row is only a heading: what is under it sorts as the top level does (Services and Detached last).
+  return tree.map((n) => (n.children?.length ? { ...n, children: sortTree(n.children, key, reverse, n.kind === "machine") } : n))
     .sort((a, b) => last(a) - last(b) || cmp(a, b));
 }
 
@@ -423,6 +432,18 @@ const hay = (n) => [n.label, n.sub, n.args, n.address, n.pid].filter((x) => x !=
  * Returns { tree, open }: `open` holds the ancestors of matches, to expand while searching.
  */
 export function filterTree(tree, { groups, minMem = 0, query = "" } = {}) {
+  if (tree[0]?.kind === "machine") {
+    // Filter inside each machine; one with nothing left goes, unless nothing was asked for (an unreadable machine stays).
+    const open = new Set(), asked = Boolean(query.trim()) || minMem > 0 || Boolean(groups);
+    const kept = tree.flatMap((m) => {
+      const r = filterTree(m.children, { groups, minMem, query });
+      if (!r.tree.length && (asked && m.children.length || query.trim())) return [];
+      for (const id of r.open) open.add(id);
+      if (query.trim()) open.add(m.id);
+      return [{ ...m, children: r.tree }];
+    });
+    return { tree: kept, open };
+  }
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const open = new Set();
   const small = (n) => (n.kind === "proc" || n.kind === "term" || n.kind === "group") && n.mem < minMem;
