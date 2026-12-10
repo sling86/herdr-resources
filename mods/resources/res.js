@@ -326,7 +326,7 @@ function sessionTree(terminals, procs, cpu, spaces, now, machine) {
     return {
       id: `space:${spaceId}`, kind: "space", spaceId: s ? spaceId : null, label: s?.name ?? (spaceId === "background" ? "Background" : "Closed space"),
       // One tab is just noise between the space and its terminals.
-      sub: s?.machine ?? "", status: s?.status ?? null, ...total(tabNodes), children: tabNodes.length === 1 ? tabNodes[0].children : tabNodes,
+      sub: "", status: s?.status ?? null, ...total(tabNodes), children: tabNodes.length === 1 ? tabNodes[0].children : tabNodes,
     };
   }).sort(byMem);
 }
@@ -436,6 +436,8 @@ export function filterTree(tree, { groups, minMem = 0, query = "" } = {}) {
     // Filter inside each machine; one with nothing left goes, unless nothing was asked for (an unreadable machine stays).
     const open = new Set(), asked = Boolean(query.trim()) || minMem > 0 || Boolean(groups);
     const kept = tree.flatMap((m) => {
+      // A search for the machine's own name keeps all of it (its rows no longer carry the name).
+      if (query.trim() && query.toLowerCase().split(/\s+/).filter(Boolean).every((w) => m.label.toLowerCase().includes(w))) { open.add(m.id); return [m]; }
       const r = filterTree(m.children, { groups, minMem, query });
       if (!r.tree.length && (asked && m.children.length || query.trim())) return [];
       for (const id of r.open) open.add(id);
