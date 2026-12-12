@@ -221,7 +221,9 @@ export default class Resources extends View {
     const lvl = ageLevel(n.ageS ?? 0);
     const ageColor = lvl === "old" ? t.blocked : lvl === "day" ? t.working : t.muted;
     // A machine's own bar is what it has in use (from the OS, not the sum of its rows, which counts shared pages twice).
-    const share = sys?.memTotal ? Math.min(1, Math.max(0.01, (n.kind === "machine" ? sys.memTotal - sys.memAvail : n.mem) / sys.memTotal)) : 0;
+    // Rows under it are drawn on a square-root scale: 500 MB of 64 GB is under 1%, a sliver nobody can compare.
+    const part = sys?.memTotal ? Math.min(1, (n.kind === "machine" ? sys.memTotal - sys.memAvail : n.mem) / sys.memTotal) : 0;
+    const share = part ? Math.max(0.02, n.kind === "machine" ? part : Math.sqrt(part)) : 0;
     const strong = n.kind === "space" || n.kind === "term";
     // With command lines on, a process shows its pid and full command; the row cuts it short and the tooltip has it all.
     const sub = this.cmd && n.kind === "proc" && n.args ? `${n.pid} · ${n.args}` : n.sub;
@@ -340,6 +342,6 @@ export default class Resources extends View {
           }))
         : div().flex_1().p(14).text_size(12.5).text_color(t.muted).child(this.error ? `Couldn't read processes: ${this.error}` : !this.sample && !full.length ? "Reading processes…" : query || this.big || this.groups.size < GROUPS.length ? "Nothing matches." : "No terminals."))
       .child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)
-        .child("CPU on a row is % of one core; the machine figure is % of all cores. A bar is a share of that machine's memory. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
+        .child("CPU on a row is % of one core; the machine figure is % of all cores. A machine's bar is its memory in use; a row's bar is its share of that machine, stretched (square root) so small ones compare. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
   }
 }
