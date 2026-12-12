@@ -179,6 +179,7 @@ export default class Resources extends View {
 
   // The test hook's commands; see init.
   command(c) {
+    if (c === "expand") { this.expanded = new Set(allIds(this.full ?? [])); return; }
     const m = /^(menu|end|tree)-(\d+)$/.exec(c);
     if (!m) { if (c === "close") { this.menuFor = this.ending = null; this.search.set_value(""); } return; }
     let id = null;
