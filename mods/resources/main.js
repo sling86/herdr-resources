@@ -75,15 +75,15 @@ export default class Resources extends View {
       cx.notify();
     });
     this.appIcons = new Set();   // programs whose own icon is saved under APP_ICONS
-    this.loadAppIcons(cx);
-    cx.timer.every(APP_ICONS_EVERY_MS, (cx) => this.loadAppIcons(cx));
     this.tick(cx);
     cx.timer.every(EVERY_MS, (cx) => this.tick(cx));
   }
 
+  // Called from tick, so it runs as soon as the panel is looked at (a hidden panel at start-up used to wait 5 minutes).
   // New programs get their icon on the next pass; a failure just leaves the glyphs.
   loadAppIcons(cx) {
-    if (window()?.platform !== "windows" || !shown()) return;
+    if (window()?.platform !== "windows" || Date.now() - (this.appIconsAt ?? 0) < APP_ICONS_EVERY_MS) return;
+    this.appIconsAt = Date.now();
     cx.spawn(async (cx) => {
       try {
         const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", APP_ICONS_SCRIPT], { cwd: appHome(), timeout: 30000 });
@@ -108,6 +108,7 @@ export default class Resources extends View {
 
   tick(cx) {
     if (!shown()) return;
+    this.loadAppIcons(cx);
     this.tickFar(cx);
     const win = window()?.platform === "windows";
     if (this.busy || (win && Date.now() - this.prevAt < WIN_EVERY_MS)) return;
