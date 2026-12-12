@@ -21,11 +21,18 @@ export function parseGpu(text = "") {
 }
 
 /** Parses SAMPLE_SCRIPT output into { procs: Map<pid, proc>, sys: { memTotal, memAvail, cores } }. */
+// Splits at a marker line. Plain indexOf, not a regex: the app's script engine is cut off ("interrupted") when a
+// regex split runs over a busy machine's 600 KB sample, and the machine then never shows.
+function cut(text, marker) {
+  const at = text.startsWith(marker + "\n") ? 0 : text.indexOf("\n" + marker + "\n") + 1;
+  return at === 0 && !text.startsWith(marker + "\n") ? [text, ""] : [text.slice(0, at), text.slice(at + marker.length + 1)];
+}
+
 export function parseSample(text) {
   // Markers on a line of their own: the sampling shell's own command line (in the ps list) holds them too.
-  const [procPart = "", rest = ""] = text.split(/^<<ps>>$/m);
-  const [statPart = "", cgAll = ""] = procPart.split(/^<<cg>>$/m);
-  const [cgPart = "", ioPart = ""] = cgAll.split(/^<<io>>$/m);
+  const [procPart, rest] = cut(text, "<<ps>>");
+  const [statPart, cgAll] = cut(procPart, "<<cg>>");
+  const [cgPart, ioPart] = cut(cgAll, "<<io>>");
   // "/proc/<pid>/io:read_bytes: N": bytes that really went to or came from disk. Only your own processes can be read.
   const ioBytes = new Map();
   for (const line of ioPart.split("\n")) {
@@ -38,10 +45,10 @@ export function parseSample(text) {
     const m = /^\/proc\/(\d+)\/cgroup:0::.*\/([^/]+)$/.exec(line);
     if (m) units.set(Number(m[1]), m[2]);
   }
-  const [psPart = "", sysAll = ""] = rest.split(/^<<sys>>$/m);
-  const [sysPart = "", dfAll = ""] = sysAll.split(/^<<df>>$/m);
-  const [dfNet = "", gpuPart = ""] = dfAll.split(/^<<gpu>>$/m);
-  const [dfPart = "", netPart = ""] = dfNet.split(/^<<net>>$/m);
+  const [psPart, sysAll] = cut(rest, "<<sys>>");
+  const [sysPart, dfAll] = cut(sysAll, "<<df>>");
+  const [dfNet, gpuPart] = cut(dfAll, "<<gpu>>");
+  const [dfPart, netPart] = cut(dfNet, "<<net>>");
   // /proc/net/dev: "eth0: rx_bytes (7 more) tx_bytes ...". Loopback, container and bridge links would count traffic twice.
   let net = null;
   for (const line of netPart.split("\n")) {

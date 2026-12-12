@@ -276,8 +276,10 @@ export default class Resources extends View {
       for (const name of names) {
         const m = this.far.get(name) ?? { details: new Map(), prevAt: 0 };
         this.far.set(name, m);
-        if (m.busy || Date.now() - m.prevAt < (quiet ? QUIET_EVERY_MS : FAR_EVERY_MS)) continue;
+        // A read the engine cut off never clears busy, so one that has run 30 s is given up on.
+        if ((m.busy && Date.now() - m.busyAt < 30000) || Date.now() - m.prevAt < (quiet ? QUIET_EVERY_MS : FAR_EVERY_MS)) continue;
         m.busy = true;
+        m.busyAt = Date.now();
         cx.spawn(async (cx) => {
           const started = Date.now();
           try {
