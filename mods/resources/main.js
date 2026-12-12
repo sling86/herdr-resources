@@ -10,6 +10,8 @@ const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
 const FAR_EVERY_MS = 10000; // a sample over ssh is a few hundred KB each time
 const INDENT = 14;
+// shortcut: a draw that takes too long is cut off ("interrupted") and Expand all can ask for thousands of rows; upgrade to a virtual list if gpui-kit gets one here.
+const MAX_ROWS = 300;
 const BIG_PROC_GB = [0, 4, 8, 16]; // the "big process" alert's sizes, cycled by its chip (0: off)
 const SORT_KEYS = [["mem", "Memory"], ["cpu", "CPU"], ["io", "I/O"], ["age", "Age"], ["name", "Name"]];
 const GROUPS = [["sessions", "Sessions"], ["services", "Services"], ["detached", "Detached"], ["other", "Other programs"]];
@@ -560,11 +562,12 @@ export default class Resources extends View {
         .when(this.ioCol, (el) => el.child(heading("io", "I/O", (d) => d.w(56).flex_none().justify_end())))
         .child(heading("age", "Age", (d) => d.w(36).flex_none().justify_end()))))
       .child(rows.length
-        ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.flatMap((r) => {
+        ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.slice(0, MAX_ROWS).flatMap((r) => {
             if (r.node.kind === "machine") at = atOf(r.node.id);
             const line = this.row(r, t, at, paneTerms);
             return this.menuFor === r.node.id ? [line, this.menu(r.node, r.depth, at, t)] : [line];
-          }))
+          })).when(rows.length > MAX_ROWS, (el) => el.child(div().px(10).py(6).text_size(11).text_color(t.muted)
+            .child(`${rows.length - MAX_ROWS} more rows not drawn. Search, collapse a group or turn a filter off to see them.`)))
         : div().flex_1().p(14).text_size(12.5).text_color(t.muted).child(this.error ? `Couldn't read processes: ${this.error}` : !this.sample && !full.length ? "Reading processes…" : query || this.big || this.groups.size < GROUPS.length ? "Nothing matches." : "No terminals."))
       .child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)
         .child("CPU on a row is % of one core; the machine figure is % of all cores. A machine's bar is its memory in use; a row's bar is its share of that machine, stretched (square root) so small ones compare. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click a process for its menu."));
