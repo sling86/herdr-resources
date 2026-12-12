@@ -9,10 +9,8 @@ const SYS_SCRIPT =
 
 /** The one shell command a refresh runs: every process's stat line, then pid + full command line, then the machine's figures. */
 export const SAMPLE_SCRIPT =
-  "cat /proc/[0-9]*/stat 2>/dev/null; echo '<<cg>>'; grep -H '' /proc/[0-9]*/cgroup 2>/dev/null; echo '<<ps>>'; ps -eo pid=,uid=,args=; echo '<<sys>>'; " + SYS_SCRIPT;
+  "cat /proc/[0-9]*/stat 2>/dev/null; echo '<<cg>>'; grep -H '' /proc/[0-9]*/cgroup 2>/dev/null; echo '<<io>>'; grep -HE '^(read|write)_bytes' /proc/[0-9]*/io 2>/dev/null; echo '<<ps>>'; ps -eo pid=,uid=,args=; echo '<<sys>>'; " + SYS_SCRIPT;
 
-/** The machine's figures with no process list: cheap enough to run every minute while nobody is looking. */
-export const LIGHT_SCRIPT = "echo '<<ps>>'; echo '<<sys>>'; " + SYS_SCRIPT;
 
 /** GPU memory and load from nvidia-smi's CSV (one line per card, MiB and %), summed; null with no card or no nvidia-smi. */
 // shortcut: NVIDIA only, AMD and Intel cards show nothing; add their tools when a machine has one.
@@ -26,7 +24,14 @@ export function parseGpu(text = "") {
 export function parseSample(text) {
   // Markers on a line of their own: the sampling shell's own command line (in the ps list) holds them too.
   const [procPart = "", rest = ""] = text.split(/^<<ps>>$/m);
-  const [statPart = "", cgPart = ""] = procPart.split(/^<<cg>>$/m);
+  const [statPart = "", cgAll = ""] = procPart.split(/^<<cg>>$/m);
+  const [cgPart = "", ioPart = ""] = cgAll.split(/^<<io>>$/m);
+  // "/proc/<pid>/io:read_bytes: N": bytes that really went to or came from disk. Only your own processes can be read.
+  const ioBytes = new Map();
+  for (const line of ioPart.split("\n")) {
+    const m = /^\/proc\/(\d+)\/io:\w+:\s*(\d+)$/.exec(line);
+    if (m) ioBytes.set(Number(m[1]), (ioBytes.get(Number(m[1])) ?? 0) + Number(m[2]));
+  }
   // cgroup v2: "/proc/<pid>/cgroup:0::/user.slice/.../<unit>"; the last path part names the systemd unit.
   const units = new Map();
   for (const line of cgPart.split("\n")) {
@@ -83,13 +88,15 @@ export function parseSample(text) {
       unit: units.get(pid) ?? "",
       rss: Number(f[21]) * page,
       args: args.get(pid) ?? "",
+      ioBytes: ioBytes.get(pid),
     });
   }
   return { procs, sys: { memTotal: kb("MemTotal"), memAvail: kb("MemAvailable"), cores, hz, uid, disks, gpu: parseGpu(gpuPart), net } };
 }
 
-/** Windows has no /proc: one Windows PowerShell call gives every process as [pid, ppid, name, cmdline, rss, cpu100ns, threads, ageS, mine]. */
-const winScript = (procs) =>
+/** Windows has no /proc: one Windows PowerShell call gives every process as [pid, ppid, name, cmdline, rss, cpu100ns, threads, ageS, mine, ioBytes]. */
+// shortcut: Windows counts all of a process's I/O (files, pipes, network); Linux counts disk only. Per-process network needs admin tracing on both.
+export const WIN_SAMPLE_SCRIPT =
   "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $now=Get-Date; " +
   "$os=Get-CimInstance Win32_OperatingSystem; $me=(Get-Process -Id $PID).SessionId; " +
   "@{ sys=@{ memTotal=[double]$os.TotalVisibleMemorySize*1024; memAvail=[double]$os.FreePhysicalMemory*1024; cores=[Environment]::ProcessorCount; " +
@@ -98,12 +105,9 @@ const winScript = (procs) =>
   ",@([double](($n | Measure-Object BytesReceivedPersec -Sum).Sum), [double](($n | Measure-Object BytesSentPersec -Sum).Sum)) } catch { $null }); " +
   "disks=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { ,@($_.DeviceID, [double]$_.Size, [double]$_.FreeSpace) }); " +
   "gpu=$(try { (nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>$null) -join [char]10 } catch { '' }) }; " +
-  (procs ? "procs=@(Get-CimInstance Win32_Process | ForEach-Object { ,@($_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine, [double]$_.WorkingSetSize, " +
-  "[double]($_.KernelModeTime + $_.UserModeTime), $_.ThreadCount, $(if ($_.CreationDate) { ($now - $_.CreationDate).TotalSeconds } else { 0 }), ($_.SessionId -eq $me)) }) } " : "procs=@() } ") +
+  "procs=@(Get-CimInstance Win32_Process | ForEach-Object { ,@($_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine, [double]$_.WorkingSetSize, " +
+  "[double]($_.KernelModeTime + $_.UserModeTime), $_.ThreadCount, $(if ($_.CreationDate) { ($now - $_.CreationDate).TotalSeconds } else { 0 }), ($_.SessionId -eq $me), [double]($_.ReadTransferCount + $_.WriteTransferCount)) }) } " +
   "| ConvertTo-Json -Compress -Depth 4";
-export const WIN_SAMPLE_SCRIPT = winScript(true);
-/** As LIGHT_SCRIPT: the machine's figures, no processes. */
-export const WIN_LIGHT_SCRIPT = winScript(false);
 
 /** Parses WIN_SAMPLE_SCRIPT output into the same shape as parseSample. CPU time is in 100 ns units, so hz is 1e7. */
 export function parseWindowsSample(text) {
@@ -111,11 +115,11 @@ export function parseWindowsSample(text) {
   const exe = (s) => s.replace(/\.exe$/i, "");
   const procs = new Map();
   // ConvertTo-Json flattens a one-process list to a bare row; never happens on a live machine, but stay safe.
-  for (const [pid, ppid, name, cmd, rss, ticks, threads, ageS, mine] of Array.isArray(rows[0]) ? rows : [rows]) {
+  for (const [pid, ppid, name, cmd, rss, ticks, threads, ageS, mine, ioBytes] of Array.isArray(rows[0]) ? rows : [rows]) {
     if (!pid) continue;
     // Forward slashes and no ".exe", so kindOf reads "C:\x\bun.exe run a.ts" like "/x/bun run a.ts".
     const args = (cmd ?? "").replace(/"/g, "").replace(/\\/g, "/").replace(/\.exe\b/gi, "");
-    procs.set(pid, { pid, comm: exe(name ?? ""), ppid, ticks, threads, ageS: Math.max(0, ageS), mine: Boolean(mine), unit: "", rss, args });
+    procs.set(pid, { pid, comm: exe(name ?? ""), ppid, ticks, threads, ageS: Math.max(0, ageS), mine: Boolean(mine), unit: "", rss, args, ioBytes: ioBytes ?? undefined });
   }
   const d = sys.disks ?? [];
   const disks = (Array.isArray(d[0]) ? d : d.length ? [d] : []).filter((r) => r[1] > 0).map(([name, total, free]) => ({ name, total, free }));
@@ -130,6 +134,40 @@ export function cpuOf(prev, procs, elapsedMs, hz = 100) {
     out.set(pid, before !== undefined && elapsedMs > 0 ? Math.max(0, ((p.ticks - before) / hz) * (1000 / elapsedMs) * 100) : 0);
   }
   return out;
+}
+
+/**
+ * Sets `io` (bytes a second) on every process from two samples' byte counts, and returns this sample's counts for next time.
+ * A process seen for the first time, or one that can't be read, gets 0.
+ */
+export function withIo(prev, procs, elapsedMs) {
+  const next = new Map();
+  for (const [pid, p] of procs) {
+    const before = prev?.get(pid);
+    p.io = p.ioBytes !== undefined && before !== undefined && elapsedMs > 0 ? Math.max(0, ((p.ioBytes - before) * 1000) / elapsedMs) : 0;
+    if (p.ioBytes !== undefined) next.set(pid, p.ioBytes);
+  }
+  return next;
+}
+
+/**
+ * Your own processes that have run away: one holding a full core (90% or more) for `cpuMs`, or one over `memLimit` bytes (0: off).
+ * `state` carries what was hot and what was already told between samples; each is told once until it stops.
+ * Returns { state, alerts: [{ pid, title, text }] }.
+ */
+export function runaways(state, procs, cpu, now, { memLimit = 0, cpuMs = 600000 } = {}) {
+  const hot = new Map(), told = new Set(), alerts = [];
+  const tell = (key, p, title, text) => { told.add(key); if (!state?.told?.has(key)) alerts.push({ pid: p.pid, title, text: `${kindOf(p.comm, p.args).label} (pid ${p.pid}) ${text}` }); };
+  for (const p of procs.values()) {
+    if (!p.mine) continue;
+    if ((cpu.get(p.pid) ?? 0) >= 90) {
+      const since = state?.hot?.get(p.pid) ?? now;
+      hot.set(p.pid, since);
+      if (now - since >= cpuMs) tell(`cpu:${p.pid}`, p, "process stuck on a full core", `has used a full core for ${Math.round((now - since) / 60000)} minutes`);
+    }
+    if (memLimit && p.rss >= memLimit) tell(`mem:${p.pid}`, p, "process using a lot of memory", `is using ${bytes(p.rss)}`);
+  }
+  return { state: { hot, told }, alerts };
 }
 
 export const ticksOf = (procs) => new Map([...procs].map(([pid, p]) => [pid, p.ticks]));
@@ -209,11 +247,11 @@ export function netRate(prev, cur, elapsedMs) {
   return { down: ((cur.rx - prev.rx) * 1000) / elapsedMs, up: ((cur.tx - prev.tx) * 1000) / elapsedMs };
 }
 
-/** What is worth a notice on a machine: memory 90% or more in use, or a disk under 5% free. Each has a stable `key`, so it is told once. */
+/** What is worth a notice on a machine: memory 90% or more in use, or a disk under 5% free and under 20 GB (a big drive at 3% still has room). Each has a stable `key`, so it is told once. */
 export function alertsOf(sys) {
   const out = [];
   if (sys?.memTotal && (sys.memTotal - sys.memAvail) / sys.memTotal >= 0.9) out.push({ key: "mem", text: `Memory ${Math.round(((sys.memTotal - sys.memAvail) / sys.memTotal) * 100)}% used (${bytes(sys.memAvail)} left)` });
-  for (const d of sys?.disks ?? []) if (d.free / d.total < 0.05) out.push({ key: `disk:${d.name}`, text: `Disk ${d.name} has ${bytes(d.free)} free (${Math.round((d.free / d.total) * 100)}%)` });
+  for (const d of sys?.disks ?? []) if (d.free / d.total < 0.05 && d.free < 20 * 1024 ** 3) out.push({ key: `disk:${d.name}`, text: `Disk ${d.name} has ${bytes(d.free)} free (${Math.round((d.free / d.total) * 100)}%)` });
   return out;
 }
 
@@ -287,7 +325,7 @@ export function childrenOf(procs) {
 }
 
 const byMem = (a, b) => b.mem - a.mem || a.label.localeCompare(b.label);
-const total = (nodes) => nodes.reduce((acc, n) => ({ mem: acc.mem + n.mem, cpu: acc.cpu + n.cpu }), { mem: 0, cpu: 0 });
+const total = (nodes) => nodes.reduce((acc, n) => ({ mem: acc.mem + n.mem, cpu: acc.cpu + n.cpu, io: acc.io + (n.io ?? 0) }), { mem: 0, cpu: 0, io: 0 });
 
 /** The machine an hc address is on ("tm-work/t7" -> "tm-work"), null for this computer. */
 export const machineOf = (address) => (address.includes("/") ? address.slice(0, address.indexOf("/")) : null);
@@ -346,13 +384,13 @@ function procNode(pid, procs, kids, cpu, seen = new Set()) {
   seen.add(pid);
   const kind = kindOf(p.comm, p.args);
   const children = (kids.get(pid) ?? []).map((c) => procNode(c, procs, kids, cpu, seen)).filter(Boolean);
-  const own = { mem: p.rss, cpu: cpu.get(pid) ?? 0 };
+  const own = { mem: p.rss, cpu: cpu.get(pid) ?? 0, io: p.io ?? 0 };
   const below = total(children);
   return {
     id: `proc:${pid}`, kind: "proc", pid, mine: p.mine, type: kind.type, key: kind.key, color: colorOf(kind), label: kind.label,
     sub: [`pid ${pid}`, p.threads > 1 ? `${p.threads} threads` : ""].filter(Boolean).join(" · "),
     args: p.args, ageS: p.ageS ?? 0,
-    own, mem: own.mem + below.mem, cpu: own.cpu + below.cpu,
+    own, mem: own.mem + below.mem, cpu: own.cpu + below.cpu, io: own.io + below.io,
     children: groupSiblings(children, `proc:${pid}`),
   };
 }
@@ -441,7 +479,7 @@ export function withOthers(tree, procs, cpu) {
     const kind = kindOf(p.comm, p.args), key = kind.key || "unknown";
     push(byKey, key, {
       id: `proc:${p.pid}`, kind: "proc", pid: p.pid, mine: p.mine, type: kind.type, key, color: colorOf(kind), label: kind.label || key,
-      sub: `pid ${p.pid}`, args: p.args, ageS: p.ageS ?? 0, mem: p.rss, cpu: cpu.get(p.pid) ?? 0, children: [],
+      sub: `pid ${p.pid}`, args: p.args, ageS: p.ageS ?? 0, mem: p.rss, cpu: cpu.get(p.pid) ?? 0, io: p.io ?? 0, children: [],
     });
   }
   const nodes = [...byKey].map(([key, list]) => (list.length === 1 ? list[0] : {
@@ -529,6 +567,7 @@ export function withAges(tree) {
 const SORTS = {
   mem: (a, b) => b.mem - a.mem,
   cpu: (a, b) => b.cpu - a.cpu || b.mem - a.mem,
+  io: (a, b) => (b.io ?? 0) - (a.io ?? 0) || b.mem - a.mem,
   age: (a, b) => (b.ageS ?? 0) - (a.ageS ?? 0),
   name: (a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }),
 };

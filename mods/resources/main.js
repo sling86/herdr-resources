@@ -3,14 +3,15 @@
 // `hc get` once per live terminal. Icons and tiles follow Herdr's program table.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { appHome, exec, focused, layout, notify, panes, props, run, spaces, terminals, theme, window } from "herdr";
-import { LIGHT_SCRIPT, SAMPLE_SCRIPT, WIN_LIGHT_SCRIPT, WIN_SAMPLE_SCRIPT, alertsOf, killTreeCommand, netRate, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, extras, filterTree, killCommand, topProcs, groupOf, jumpOf, machineCpu, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges, withOthers } from "./res.js";
+import { appHome, exec, focused, layout, nextCommand, notify, panes, props, run, spaces, terminals, theme, window } from "herdr";
+import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, alertsOf, killTreeCommand, netRate, runaways, withIo, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, extras, filterTree, killCommand, topProcs, groupOf, jumpOf, machineCpu, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges, withOthers } from "./res.js";
 
 const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
 const FAR_EVERY_MS = 10000; // a sample over ssh is a few hundred KB each time
 const INDENT = 14;
-const SORT_KEYS = [["mem", "Memory"], ["cpu", "CPU"], ["age", "Age"], ["name", "Name"]];
+const BIG_PROC_GB = [0, 4, 8, 16]; // the "big process" alert's sizes, cycled by its chip (0: off)
+const SORT_KEYS = [["mem", "Memory"], ["cpu", "CPU"], ["io", "I/O"], ["age", "Age"], ["name", "Name"]];
 const GROUPS = [["sessions", "Sessions"], ["services", "Services"], ["detached", "Detached"], ["other", "Other programs"]];
 const BIG = 100 * 1024 ** 2;
 const APP_ICONS = "data/resources-icons"; // under the app's folder, where image() can read them
@@ -32,7 +33,7 @@ const LINUX_ICONS_SCRIPT =
   "/usr/share/pixmaps/\"$i\".png /usr/share/pixmaps/\"$i\".svg 2>/dev/null | head -1); fi; " +
   "case \"$p\" in *.png|*.svg) cp \"$p\" \"$d/$k.${p##*.}\";; esac; done; ls \"$d\"";
 const HISTORY = 24; // samples kept per machine for the little history lines
-const LIGHT_EVERY_MS = 60000; // with the panel hidden: memory and disks only, for the alerts
+const QUIET_EVERY_MS = 60000; // with the panel hidden: one sample a minute, only to raise alerts
 const ICON_PATHS = (i) => ["hicolor/48x48/apps/$.png", "hicolor/64x64/apps/$.png", "hicolor/scalable/apps/$.svg"].map((p) => "/usr/share/icons/" + p.replace("$", i))
   .concat(["/usr/share/pixmaps/" + i + ".png", "/usr/share/pixmaps/" + i + ".svg"]).join(" ");
 /**
@@ -89,6 +90,9 @@ export default class Resources extends View {
     this.big = Boolean(saved.big);
     this.cmd = Boolean(saved.cmd);
     this.top = saved.top !== false;
+    this.alertsOn = saved.alerts !== false;
+    this.bigProc = BIG_PROC_GB.includes(saved.bigProc) ? saved.bigProc : 8;
+    this.ioCol = Boolean(saved.ioCol);
     this.search = InputState.new({ placeholder: "Search name, pid, command…" });
     this.search.on("change", (_e, cx) => cx.notify());
     cx.spawn(async (cx) => {
@@ -109,6 +113,9 @@ export default class Resources extends View {
     this.net = null;             // this computer's network speed: { down, up } bytes a second
     // Alerts already told, as "<machine>|<key>", kept across restarts so a full disk is said once, not on every start.
     try { this.alerted = new Set(JSON.parse(localStorage.getItem("alerted") ?? "[]")); } catch { this.alerted = new Set(); }
+    // "herdr-app do resources.menu-<pid>" (or end-<pid>, tree-<pid>, close) opens a process's menu or its confirm line
+    // without a click, so a screenshot can check them. It never presses "End it".
+    cx.spawn(async (cx) => { while (true) { this.command(await nextCommand()); cx.notify(); } });
     this.tick(cx);
     cx.timer.every(EVERY_MS, (cx) => this.tick(cx));
   }
@@ -132,22 +139,22 @@ export default class Resources extends View {
 
   /**
    * One machine's sample. `win`: true, false, or undefined to find out (sh first, then PowerShell).
-   * `light`: the machine's figures only, no processes (for the alerts while nobody is looking).
    */
-  async sampleOn(on, win, light = false) {
+  async sampleOn(on, win) {
     const opts = { timeout: 10000, ...(on ? { on } : {}) };
     if (win !== true) {
-      const r = await exec("sh", ["-c", light ? LIGHT_SCRIPT : SAMPLE_SCRIPT], opts).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      const r = await exec("sh", ["-c", SAMPLE_SCRIPT], opts).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
       if (r.code === 0 && r.stdout.includes("<<sys>>")) return { sample: parseSample(r.stdout), win: false };
       if (win === false) throw new Error(r.stderr || "Process sample failed");
     }
-    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", light ? WIN_LIGHT_SCRIPT : WIN_SAMPLE_SCRIPT], opts);
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_SAMPLE_SCRIPT], opts);
     if (r.code !== 0) throw new Error(r.stderr || "Process sample failed");
     return { sample: parseWindowsSample(r.stdout), win: true };
   }
 
   // Tells each new problem on a machine once (memory nearly full, a disk nearly full), and forgets it when it clears.
   alert(name, sys) {
+    if (!this.alertsOn) return;
     const label = name ?? "This computer", now = new Set(alertsOf(sys).map((a) => `${name ?? ""}|${a.key}`));
     let changed = false;
     for (const a of alertsOf(sys)) {
@@ -160,23 +167,26 @@ export default class Resources extends View {
     if (changed) try { localStorage.setItem("alerted", JSON.stringify([...this.alerted])); } catch { /* told again next start */ }
   }
 
-  // With the panel hidden: once a minute, each machine's memory and disks (no process list), only to raise alerts.
-  lightTick(cx) {
-    if (this.lightBusy || Date.now() - (this.lightAt ?? 0) < LIGHT_EVERY_MS) return;
-    this.lightBusy = true;
-    this.lightAt = Date.now();
-    cx.spawn(async () => {
-      let names = [];
-      try { const ls = await exec("hc", ["ls", "--json"], { timeout: 5000 }); if (ls.code === 0) names = remoteMachines(ls.stdout); } catch { /* this computer only */ }
-      await Promise.all([null, ...names].map(async (name) => {
-        try {
-          const { sample, win } = await this.sampleOn(name, name ? this.far.get(name)?.win : window()?.platform === "windows", true);
-          if (name && this.far.has(name)) this.far.get(name).win = win;
-          this.alert(name, sample.sys);
-        } catch { /* a machine that can't be read raises nothing */ }
-      }));
-      this.lightBusy = false;
-    });
+  // A process of yours stuck on a full core for ten minutes, or over the "big process" size: told once each.
+  // `holder` keeps the state between samples (this view for this computer, the machine's entry otherwise).
+  runaway(name, holder, sample, cpu, now) {
+    const r = runaways(holder.run, sample.procs, cpu ?? new Map(), now, { memLimit: this.bigProc * 1024 ** 3 });
+    holder.run = r.state;
+    if (this.alertsOn) for (const a of r.alerts) notify({ title: `${name ?? "This computer"}: ${a.title}`, body: a.text, level: "warning" });
+  }
+
+  // The test hook's commands; see init.
+  command(c) {
+    const m = /^(menu|end|tree)-(\d+)$/.exec(c);
+    if (!m) { if (c === "close") { this.menuFor = this.ending = null; this.search.set_value(""); } return; }
+    let id = null;
+    const walk = (n) => { if (!id && n.kind === "proc" && n.pid === Number(m[2])) id = n.id; for (const k of n.children ?? []) walk(k); };
+    for (const n of this.full ?? []) walk(n);
+    if (!id) return;
+    this.search.set_value(`pid ${m[2]}`); // the search opens the path down to it
+    this.menuFor = id;
+    this.ending = m[1] === "menu" ? null : id;
+    this.endTree = m[1] === "tree";
   }
 
   // Icons for programs on another machine that this computer has none for: asked for once per program, saved beside the local ones.
@@ -208,11 +218,13 @@ export default class Resources extends View {
   }
 
   tick(cx) {
-    if (!shown()) { this.lightTick(cx); return; }
-    this.loadAppIcons(cx);
-    this.tickFar(cx);
+    // Hidden: one sample a minute, only so the alerts still fire; none at all with alerts off.
+    const quiet = !shown();
+    if (quiet && !this.alertsOn) return;
+    if (!quiet) this.loadAppIcons(cx);
+    this.tickFar(cx, quiet);
     const win = window()?.platform === "windows";
-    if (this.busy || (win && Date.now() - this.prevAt < WIN_EVERY_MS)) return;
+    if (this.busy || Date.now() - this.prevAt < (quiet ? QUIET_EVERY_MS : win ? WIN_EVERY_MS : 0)) return;
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
@@ -220,6 +232,7 @@ export default class Resources extends View {
         const { sample } = await this.sampleOn(null, win);
         const now = Date.now();
         this.cpu = cpuOf(this.prevTicks, sample.procs, now - this.prevAt, sample.sys.hz);
+        this.prevIo = withIo(this.prevIo, sample.procs, now - this.prevAt);
         this.prevTicks = ticksOf(sample.procs);
         this.net = netRate(this.prevNet, sample.sys.net, now - this.prevAt);
         this.prevNet = sample.sys.net;
@@ -227,6 +240,7 @@ export default class Resources extends View {
         this.sample = sample;
         this.hist = pushHist(this.hist, sample.sys, this.cpu);
         this.alert(null, sample.sys);
+        this.runaway(null, this, sample, this.cpu, now);
         // Built here, not in render: a draw that takes too long is cut off, and three machines' trees do.
         this.tree = withAges(withOthers(buildTree(list, sample.procs, this.cpu, spaces(), now), sample.procs, this.cpu));
         this.seq = (this.seq ?? 0) + 1;
@@ -244,8 +258,9 @@ export default class Resources extends View {
   }
 
   // Each ssh machine is sampled on its own clock, so a slow or dead one never holds up this computer's rows.
-  tickFar(cx) {
-    if (this.farBusy) return;
+  tickFar(cx, quiet = false) {
+    if (this.farBusy || (quiet && Date.now() - (this.farAt ?? 0) < QUIET_EVERY_MS)) return;
+    this.farAt = Date.now();
     this.farBusy = true;
     cx.spawn(async (cx) => {
       let names = [];
@@ -258,7 +273,7 @@ export default class Resources extends View {
       for (const name of names) {
         const m = this.far.get(name) ?? { details: new Map(), prevAt: 0 };
         this.far.set(name, m);
-        if (m.busy || Date.now() - m.prevAt < FAR_EVERY_MS) continue;
+        if (m.busy || Date.now() - m.prevAt < (quiet ? QUIET_EVERY_MS : FAR_EVERY_MS)) continue;
         m.busy = true;
         cx.spawn(async (cx) => {
           const started = Date.now();
@@ -266,11 +281,13 @@ export default class Resources extends View {
             const list = await refreshTerminals((args) => exec("hc", args, { timeout: 5000 }), terminals(), m.details, name);
             const { sample, win } = await this.sampleOn(name, m.win);
             m.cpu = cpuOf(m.prevTicks, sample.procs, started - m.prevAt, sample.sys.hz);
+            m.prevIo = withIo(m.prevIo, sample.procs, started - m.prevAt);
             m.prevTicks = ticksOf(sample.procs);
             m.hist = pushHist(m.hist ?? [], sample.sys, m.cpu);
             m.net = netRate(m.prevNet, sample.sys.net, started - m.prevAt);
             m.prevNet = sample.sys.net;
             this.alert(name, sample.sys);
+            this.runaway(name, m, sample, m.cpu, started);
             Object.assign(m, { sample, win, error: null, tree: withAges(tagMachine(withOthers(buildTree(list, sample.procs, m.cpu, spaces(), started, name), sample.procs, m.cpu), name)) });
           } catch (e) {
             Object.assign(m, { error: String(e?.message ?? e).slice(0, 120), sample: null, tree: [], prevTicks: null });
@@ -286,7 +303,7 @@ export default class Resources extends View {
   }
 
   remember() {
-    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], other: this.groups.has("other"), big: this.big, cmd: this.cmd, top: this.top })); } catch { /* not remembered */ }
+    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], other: this.groups.has("other"), big: this.big, cmd: this.cmd, top: this.top, alerts: this.alertsOn, bigProc: this.bigProc, ioCol: this.ioCol })); } catch { /* not remembered */ }
   }
 
   toggle(id, cx) {
@@ -413,6 +430,8 @@ export default class Resources extends View {
         .when(Boolean(sub), (el) => el.child(div().truncate().text_size(10).text_color(t.dim).child(sub))))
       .when(n.kind === "machine" && Boolean(at.hist?.length), (el) => el.child(v_flex().id(`hist-${n.id}`).flex_none().gap(1).tooltip("Memory (top) and CPU (bottom) over the last few minutes")
         .child(this.spark(at.hist, "mem", t.accent, t)).child(this.spark(at.hist, "cpu", t.working, t))))
+      .when(n.kind === "machine" && Boolean(at.net), (el) => el.child(v_flex().flex_none().w(60).text_size(9).text_color(t.dim)
+        .child(div().truncate().child(`↓ ${bytes(at.net.down)}/s`)).child(div().truncate().child(`↑ ${bytes(at.net.up)}/s`))))
       .child(this.jump(n, t, paneTerms))
       .child(div().relative().w(46).h(4).flex_none().rounded(2).bg(t.raised)
         .child(div().absolute().top(0).left(0).h(4).rounded(2).bg(memColor).w(`${Math.round(share * 100)}%`).transition("width", 300)))
@@ -421,6 +440,7 @@ export default class Resources extends View {
         .child(div().text_size(11).text_color(cpuColor).child(`${Math.round(n.cpu)}%`))
         .child(div().relative().w(30).h(2).rounded(1).bg(t.raised)
           .child(div().absolute().top(0).right(0).h(2).rounded(1).bg(cpuColor).w(`${Math.round(cpuShare * 100)}%`))))
+      .when(this.ioCol, (el) => el.child(div().w(56).flex_none().text_size(10).text_color(n.io >= 10 * 1024 ** 2 ? t.working : t.muted).text_right().child(n.io >= 1024 ? `${bytes(n.io)}/s` : "")))
       .child(div().w(36).flex_none().text_size(11).text_color(ageColor).text_right().child(n.ageS ? age(n.ageS) : ""));
   }
 
@@ -430,10 +450,10 @@ export default class Resources extends View {
     if (this.builtSeq !== this.seq) {
       // With ssh machines about, each machine is a parent row; alone, this computer's rows stay at the top level.
       // Short, so disk and GPU still fit a narrow panel; the row's tooltip has the whole line.
-      const used = (sys, cpu, net) => [`${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}%`, extras(sys, net), `${sys.cores} cores`].filter(Boolean).join(" · ");
+      const used = (sys, cpu) => [`${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}%`, extras(sys), `${sys.cores} cores`].filter(Boolean).join(" · ");
       this.full = this.far.size === 0 ? this.tree ?? [] : byMachine([
-        { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys, this.cpu, this.net) : this.error ?? "reading…", tree: this.tree ?? [] },
-        ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys, m.cpu, m.net) : "reading…"), tree: m.tree ?? [] })),
+        { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys, this.cpu) : this.error ?? "reading…", tree: this.tree ?? [] },
+        ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys, m.cpu) : "reading…"), tree: m.tree ?? [] })),
       ]);
       for (const n of this.full) if (n.kind === "machine") n.args = n.sub;
       this.builtSeq = this.seq;
@@ -461,10 +481,10 @@ export default class Resources extends View {
     const sum = sumOf("sessions"), other = sumOf("other");
     const sys = this.sample?.sys;
     // Rows come machine by machine; with no ssh machines they are all this computer's.
-    const here = { sys, cpu: this.cpu, hist: this.hist, procs: this.sample?.procs, on: null, win: window()?.platform === "windows" };
-    const atOf = (id) => { const name = id.slice(8), m = this.far.get(name); return name ? { sys: m?.sample?.sys, cpu: m?.cpu, hist: m?.hist, procs: m?.sample?.procs, on: name, win: Boolean(m?.win) } : here; };
+    const here = { sys, cpu: this.cpu, hist: this.hist, net: this.net, procs: this.sample?.procs, on: null, win: window()?.platform === "windows" };
+    const atOf = (id) => { const name = id.slice(8), m = this.far.get(name); return name ? { sys: m?.sample?.sys, cpu: m?.cpu, hist: m?.hist, net: m?.net, procs: m?.sample?.procs, on: name, win: Boolean(m?.win) } : here; };
     let at = here;
-    const topKey = this.sort === "cpu" ? "cpu" : "mem";
+    const topKey = this.sort === "cpu" || this.sort === "io" ? this.sort : "mem";
     if (this.topKey !== `${this.builtSeq}:${topKey}`) { this.tops = topProcs(full, topKey); this.topKey = `${this.builtSeq}:${topKey}`; }
     const disk = sys ? extras(sys, this.net) : "";
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
@@ -496,12 +516,12 @@ export default class Resources extends View {
         .child(div().text_size(10).text_color(t.dim).child("mem")).child(this.spark(this.hist, "mem", t.accent, t))
         .child(div().text_size(10).text_color(t.dim).child("cpu")).child(this.spark(this.hist, "cpu", t.working, t))))
       .when(this.top && (this.tops?.length ?? 0) > 0, (el) => el.child(h_flex().flex_none().px(10).py(5).gap(4).items_center().flex_wrap().border_b(1).border_color(t.border)
-        .child(div().text_size(10.5).text_color(t.dim).mr(2).child(topKey === "cpu" ? "Top CPU" : "Top memory"))
+        .child(div().text_size(10.5).text_color(t.dim).mr(2).child(topKey === "cpu" ? "Top CPU" : topKey === "io" ? "Top I/O" : "Top memory"))
         .children(this.tops.map(({ node: n, machine, value }) => div().id(`top-${n.id}`).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
           .border(1).border_color(t.border).bg(t.surface).text_color(t.foreground).hover((s) => s.bg(t.hover))
           .tooltip(`${machine ? `${machine} · ` : ""}pid ${n.pid}${n.args ? ` · ${n.args}` : ""}. Click to find it.`)
           .on_click((_e, cx) => { this.search.set_value(`pid ${n.pid}`); cx.notify(); })
-          .child(`${n.label.slice(0, 22)} ${topKey === "cpu" ? `${Math.round(value)}%` : bytes(value)}`)))))
+          .child(`${n.label.slice(0, 22)} ${topKey === "cpu" ? `${Math.round(value)}%` : topKey === "io" ? `${bytes(value)}/s` : bytes(value)}`)))))
       .child(v_flex().flex_none().px(10).py(6).gap(6).border_b(1).border_color(t.border)
         .child(h_flex().gap(6).items_center()
           .child(div().id("res-search").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border(1).border_color(query ? t.accent : t.border).bg(t.raised).cursor_text()
@@ -516,12 +536,20 @@ export default class Resources extends View {
           })))
           .child(chip("big", "≥ 100 MB", this.big, (_e, cx) => { this.big = !this.big; this.remember(); cx.notify(); }))
           .child(chip("top", "Top 5", this.top, (_e, cx) => { this.top = !this.top; this.remember(); cx.notify(); }))
-          .child(chip("cmd", "Command lines", this.cmd, (_e, cx) => { this.cmd = !this.cmd; this.remember(); cx.notify(); }))))
+          .child(chip("cmd", "Command lines", this.cmd, (_e, cx) => { this.cmd = !this.cmd; this.remember(); cx.notify(); }))
+          .child(chip("io", "I/O", this.ioCol, (_e, cx) => { this.ioCol = !this.ioCol; this.remember(); cx.notify(); }))
+          .child(chip("alerts", "Alerts", this.alertsOn, (_e, cx) => { this.alertsOn = !this.alertsOn; this.remember(); cx.notify(); }))
+          // Click to step the size: off, 4, 8, 16 GB. Only matters with Alerts on.
+          .when(this.alertsOn, (el) => el.child(chip("bigproc", this.bigProc ? `Big process ≥ ${this.bigProc} GB` : "Big process: off", this.bigProc > 0, (_e, cx) => {
+            this.bigProc = BIG_PROC_GB[(BIG_PROC_GB.indexOf(this.bigProc) + 1) % BIG_PROC_GB.length];
+            this.remember(); cx.notify();
+          })))))
       .when(rows.length > 0, (el) => el.child(h_flex().flex_none().pl(10).pr(14).pt(4).gap(6).items_center().text_size(10).text_color(t.dim)
         .child(heading("name", "Name", (d) => d.flex_1().pl(32)))
         .child(div().w(72).flex_none())
         .child(heading("mem", "Memory", (d) => d.w(58).flex_none().justify_end()))
         .child(heading("cpu", "CPU", (d) => d.w(42).flex_none().justify_end()))
+        .when(this.ioCol, (el) => el.child(heading("io", "I/O", (d) => d.w(56).flex_none().justify_end())))
         .child(heading("age", "Age", (d) => d.w(36).flex_none().justify_end()))))
       .child(rows.length
         ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.flatMap((r) => {
