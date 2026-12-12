@@ -1,11 +1,18 @@
 // What the Resources tree shows, with no Herdr or GPUI in it, so tests can run it.
 // One machine at a time: the caller samples each machine and builds its tree, then tagMachine() keeps their ids apart.
 
-/** The one shell command a refresh runs: every process's stat line, then pid + full command line, then memory and cores. */
-export const SAMPLE_SCRIPT =
-  "cat /proc/[0-9]*/stat 2>/dev/null; echo '<<cg>>'; grep -H '' /proc/[0-9]*/cgroup 2>/dev/null; echo '<<ps>>'; ps -eo pid=,uid=,args=; echo '<<sys>>'; " +
+// The machine's own figures: memory, cores, disks, network counters, GPU. true: no nvidia-smi must not fail the sample.
+const SYS_SCRIPT =
   "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; nproc; getconf CLK_TCK; getconf PAGESIZE; id -u; cat /proc/uptime; " +
-  "echo '<<df>>'; df -kP / /home 2>/dev/null | tail -n +2; echo '<<gpu>>'; nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; true"; // true: no nvidia-smi must not fail the sample
+  "echo '<<df>>'; df -kP / /home 2>/dev/null | tail -n +2; echo '<<net>>'; cat /proc/net/dev 2>/dev/null; " +
+  "echo '<<gpu>>'; nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; true";
+
+/** The one shell command a refresh runs: every process's stat line, then pid + full command line, then the machine's figures. */
+export const SAMPLE_SCRIPT =
+  "cat /proc/[0-9]*/stat 2>/dev/null; echo '<<cg>>'; grep -H '' /proc/[0-9]*/cgroup 2>/dev/null; echo '<<ps>>'; ps -eo pid=,uid=,args=; echo '<<sys>>'; " + SYS_SCRIPT;
+
+/** The machine's figures with no process list: cheap enough to run every minute while nobody is looking. */
+export const LIGHT_SCRIPT = "echo '<<ps>>'; echo '<<sys>>'; " + SYS_SCRIPT;
 
 /** GPU memory and load from nvidia-smi's CSV (one line per card, MiB and %), summed; null with no card or no nvidia-smi. */
 // shortcut: NVIDIA only, AMD and Intel cards show nothing; add their tools when a machine has one.
@@ -28,7 +35,17 @@ export function parseSample(text) {
   }
   const [psPart = "", sysAll = ""] = rest.split(/^<<sys>>$/m);
   const [sysPart = "", dfAll = ""] = sysAll.split(/^<<df>>$/m);
-  const [dfPart = "", gpuPart = ""] = dfAll.split(/^<<gpu>>$/m);
+  const [dfNet = "", gpuPart = ""] = dfAll.split(/^<<gpu>>$/m);
+  const [dfPart = "", netPart = ""] = dfNet.split(/^<<net>>$/m);
+  // /proc/net/dev: "eth0: rx_bytes (7 more) tx_bytes ...". Loopback, container and bridge links would count traffic twice.
+  let net = null;
+  for (const line of netPart.split("\n")) {
+    const m = /^\s*([^:\s]+):\s*(.+)$/.exec(line);
+    if (!m || /^(lo|veth|docker|br-|virbr|tailscale|tun|wg)/.test(m[1])) continue;
+    const f = m[2].trim().split(/\s+/).map(Number);
+    if (f.length < 9) continue;
+    net = { rx: (net?.rx ?? 0) + f[0], tx: (net?.tx ?? 0) + f[8] };
+  }
   // df -kP: filesystem, 1K blocks, used, available, capacity, mount. / and /home are often one filesystem: keep it once.
   const disks = [], seenFs = new Set();
   for (const line of dfPart.split("\n")) {
@@ -68,19 +85,25 @@ export function parseSample(text) {
       args: args.get(pid) ?? "",
     });
   }
-  return { procs, sys: { memTotal: kb("MemTotal"), memAvail: kb("MemAvailable"), cores, hz, uid, disks, gpu: parseGpu(gpuPart) } };
+  return { procs, sys: { memTotal: kb("MemTotal"), memAvail: kb("MemAvailable"), cores, hz, uid, disks, gpu: parseGpu(gpuPart), net } };
 }
 
 /** Windows has no /proc: one Windows PowerShell call gives every process as [pid, ppid, name, cmdline, rss, cpu100ns, threads, ageS, mine]. */
-export const WIN_SAMPLE_SCRIPT =
+const winScript = (procs) =>
   "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $now=Get-Date; " +
   "$os=Get-CimInstance Win32_OperatingSystem; $me=(Get-Process -Id $PID).SessionId; " +
   "@{ sys=@{ memTotal=[double]$os.TotalVisibleMemorySize*1024; memAvail=[double]$os.FreePhysicalMemory*1024; cores=[Environment]::ProcessorCount; " +
+  // shortcut: every adapter but loopback and tunnels is summed, so a Hyper-V switch can count traffic twice.
+  "net=$(try { $n=Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface | Where-Object { $_.Name -notmatch 'Loopback|isatap|Teredo' }; " +
+  ",@([double](($n | Measure-Object BytesReceivedPersec -Sum).Sum), [double](($n | Measure-Object BytesSentPersec -Sum).Sum)) } catch { $null }); " +
   "disks=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { ,@($_.DeviceID, [double]$_.Size, [double]$_.FreeSpace) }); " +
   "gpu=$(try { (nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>$null) -join [char]10 } catch { '' }) }; " +
-  "procs=@(Get-CimInstance Win32_Process | ForEach-Object { ,@($_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine, [double]$_.WorkingSetSize, " +
-  "[double]($_.KernelModeTime + $_.UserModeTime), $_.ThreadCount, $(if ($_.CreationDate) { ($now - $_.CreationDate).TotalSeconds } else { 0 }), ($_.SessionId -eq $me)) }) } " +
+  (procs ? "procs=@(Get-CimInstance Win32_Process | ForEach-Object { ,@($_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine, [double]$_.WorkingSetSize, " +
+  "[double]($_.KernelModeTime + $_.UserModeTime), $_.ThreadCount, $(if ($_.CreationDate) { ($now - $_.CreationDate).TotalSeconds } else { 0 }), ($_.SessionId -eq $me)) }) } " : "procs=@() } ") +
   "| ConvertTo-Json -Compress -Depth 4";
+export const WIN_SAMPLE_SCRIPT = winScript(true);
+/** As LIGHT_SCRIPT: the machine's figures, no processes. */
+export const WIN_LIGHT_SCRIPT = winScript(false);
 
 /** Parses WIN_SAMPLE_SCRIPT output into the same shape as parseSample. CPU time is in 100 ns units, so hz is 1e7. */
 export function parseWindowsSample(text) {
@@ -96,7 +119,7 @@ export function parseWindowsSample(text) {
   }
   const d = sys.disks ?? [];
   const disks = (Array.isArray(d[0]) ? d : d.length ? [d] : []).filter((r) => r[1] > 0).map(([name, total, free]) => ({ name, total, free }));
-  return { procs, sys: { memTotal: sys.memTotal ?? 0, memAvail: sys.memAvail ?? 0, cores: sys.cores ?? 1, hz: 1e7, uid: -1, disks, gpu: parseGpu(sys.gpu ?? "") } };
+  return { procs, sys: { memTotal: sys.memTotal ?? 0, memAvail: sys.memAvail ?? 0, cores: sys.cores ?? 1, hz: 1e7, uid: -1, disks, gpu: parseGpu(sys.gpu ?? ""), net: Array.isArray(sys.net) ? { rx: sys.net[0], tx: sys.net[1] } : null } };
 }
 
 /** Live CPU % of one core per pid, from two samples' tick counts. A pid not in `prev` (new, or first look) gets 0. */
@@ -169,14 +192,39 @@ export function bytes(n) {
 }
 
 /** Disk and GPU for a machine's line: the system disk's free space, any other disk under 10% free, then GPU memory. */
-export function extras(sys) {
+export function extras(sys, rate = null) {
   const disks = sys?.disks ?? [];
   const main = disks.find((d) => d.name === "C:" || d.name === "/") ?? disks[0];
   const low = disks.filter((d) => d !== main && d.free / d.total < 0.1);
   return [
     ...(main ? [main, ...low] : []).map((d) => `${d.name} ${bytes(d.free)} free`),
     sys?.gpu ? `GPU ${bytes(sys.gpu.used)} of ${bytes(sys.gpu.total)} · ${Math.round(sys.gpu.util)}%` : "",
+    rate ? `↓ ${bytes(rate.down)}/s ↑ ${bytes(rate.up)}/s` : "",
   ].filter(Boolean).join(" · ");
+}
+
+/** Network speed in bytes a second from two samples' counters; null on the first look or when a counter went backwards (reboot, adapter reset). */
+export function netRate(prev, cur, elapsedMs) {
+  if (!prev || !cur || elapsedMs <= 0 || cur.rx < prev.rx || cur.tx < prev.tx) return null;
+  return { down: ((cur.rx - prev.rx) * 1000) / elapsedMs, up: ((cur.tx - prev.tx) * 1000) / elapsedMs };
+}
+
+/** What is worth a notice on a machine: memory 90% or more in use, or a disk under 5% free. Each has a stable `key`, so it is told once. */
+export function alertsOf(sys) {
+  const out = [];
+  if (sys?.memTotal && (sys.memTotal - sys.memAvail) / sys.memTotal >= 0.9) out.push({ key: "mem", text: `Memory ${Math.round(((sys.memTotal - sys.memAvail) / sys.memTotal) * 100)}% used (${bytes(sys.memAvail)} left)` });
+  for (const d of sys?.disks ?? []) if (d.free / d.total < 0.05) out.push({ key: `disk:${d.name}`, text: `Disk ${d.name} has ${bytes(d.free)} free (${Math.round((d.free / d.total) * 100)}%)` });
+  return out;
+}
+
+/** Ends a process and everything it started: [program, args]. `procs`: that machine's sample (for the children on Linux). Same refusals as killCommand. */
+export function killTreeCommand(pid, win, procs) {
+  if (!killCommand(pid, win)) return null;
+  if (win) return ["taskkill", ["/PID", String(pid), "/T", "/F"]];
+  const kids = childrenOf(procs ?? new Map()), all = [], seen = new Set();
+  const walk = (p) => { if (seen.has(p)) return; seen.add(p); for (const c of kids.get(p) ?? []) walk(c); all.push(p); };
+  walk(pid);
+  return ["kill", all.filter((p) => p > 1).map(String)]; // children first, so none is left to be adopted
 }
 
 /** The command that ends one process: [program, args]. Null for the pids no one should end (the kernel, init, Windows System). */
@@ -301,7 +349,7 @@ function procNode(pid, procs, kids, cpu, seen = new Set()) {
   const own = { mem: p.rss, cpu: cpu.get(pid) ?? 0 };
   const below = total(children);
   return {
-    id: `proc:${pid}`, kind: "proc", pid, type: kind.type, key: kind.key, color: colorOf(kind), label: kind.label,
+    id: `proc:${pid}`, kind: "proc", pid, mine: p.mine, type: kind.type, key: kind.key, color: colorOf(kind), label: kind.label,
     sub: [`pid ${pid}`, p.threads > 1 ? `${p.threads} threads` : ""].filter(Boolean).join(" · "),
     args: p.args, ageS: p.ageS ?? 0,
     own, mem: own.mem + below.mem, cpu: own.cpu + below.cpu,
@@ -392,7 +440,7 @@ export function withOthers(tree, procs, cpu) {
     if (seen.has(p.pid) || !p.rss) continue; // no resident memory: a kernel thread
     const kind = kindOf(p.comm, p.args), key = kind.key || "unknown";
     push(byKey, key, {
-      id: `proc:${p.pid}`, kind: "proc", pid: p.pid, type: kind.type, key, color: colorOf(kind), label: kind.label || key,
+      id: `proc:${p.pid}`, kind: "proc", pid: p.pid, mine: p.mine, type: kind.type, key, color: colorOf(kind), label: kind.label || key,
       sub: `pid ${p.pid}`, args: p.args, ageS: p.ageS ?? 0, mem: p.rss, cpu: cpu.get(p.pid) ?? 0, children: [],
     });
   }

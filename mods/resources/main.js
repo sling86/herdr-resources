@@ -4,7 +4,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { appHome, exec, focused, layout, notify, panes, props, run, spaces, terminals, theme, window } from "herdr";
-import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, extras, filterTree, killCommand, topProcs, groupOf, jumpOf, machineCpu, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges, withOthers } from "./res.js";
+import { LIGHT_SCRIPT, SAMPLE_SCRIPT, WIN_LIGHT_SCRIPT, WIN_SAMPLE_SCRIPT, alertsOf, killTreeCommand, netRate, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, extras, filterTree, killCommand, topProcs, groupOf, jumpOf, machineCpu, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges, withOthers } from "./res.js";
 
 const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
@@ -22,7 +22,7 @@ const APP_ICONS_SCRIPT =
   "Get-Process | Where-Object Path | Group-Object { ($_.Name -split '[\\s/:]')[0].ToLower() } | ForEach-Object { " +
   "$f=Join-Path (Get-Location) (Join-Path $d ($_.Name + '.png')); if (-not (Test-Path -LiteralPath $f)) { try { " +
   "[Drawing.Icon]::ExtractAssociatedIcon($_.Group[0].Path).ToBitmap().Save($f, [Drawing.Imaging.ImageFormat]::Png) } catch {} } }; " +
-  "(Get-ChildItem $d -Filter *.png).Name";
+  "(Get-ChildItem $d).Name"; // every file: icons fetched from other machines can be .svg
 // Linux: each installed app's .desktop file names its program and icon; the icon is copied once as <program>.<png|svg>.
 const LINUX_ICONS_SCRIPT =
   "d='" + APP_ICONS + "'; mkdir -p \"$d\"; for f in /usr/share/applications/*.desktop \"$HOME\"/.local/share/applications/*.desktop /var/lib/flatpak/exports/share/applications/*.desktop; do " +
@@ -32,6 +32,21 @@ const LINUX_ICONS_SCRIPT =
   "/usr/share/pixmaps/\"$i\".png /usr/share/pixmaps/\"$i\".svg 2>/dev/null | head -1); fi; " +
   "case \"$p\" in *.png|*.svg) cp \"$p\" \"$d/$k.${p##*.}\";; esac; done; ls \"$d\"";
 const HISTORY = 24; // samples kept per machine for the little history lines
+const LIGHT_EVERY_MS = 60000; // with the panel hidden: memory and disks only, for the alerts
+const ICON_PATHS = (i) => ["hicolor/48x48/apps/$.png", "hicolor/64x64/apps/$.png", "hicolor/scalable/apps/$.svg"].map((p) => "/usr/share/icons/" + p.replace("$", i))
+  .concat(["/usr/share/pixmaps/" + i + ".png", "/usr/share/pixmaps/" + i + ".svg"]).join(" ");
+/**
+ * Run on another (Linux) machine: for each wanted program, its installed app's icon as one line "<key> <png|svg> <base64>".
+ * Read-only there. `keys` are checked against SAFE_KEY first, so they are safe inside the script.
+ */
+// shortcut: Linux machines only, and icons over 20 KB are skipped (each is written here with one command line).
+const remoteIconsScript = (keys) =>
+  "for k in " + keys.join(" ") + "; do " +
+  "f=$(grep -liE \"^Exec=([^ ]*/)?$k( |\\$)\" /usr/share/applications/*.desktop \"$HOME\"/.local/share/applications/*.desktop /var/lib/flatpak/exports/share/applications/*.desktop 2>/dev/null | head -1); " +
+  "[ -n \"$f\" ] || continue; i=$(sed -n 's/^Icon=//p' \"$f\" | head -1); [ -n \"$i\" ] || continue; " +
+  "if [ -f \"$i\" ]; then p=$i; else p=$(ls " + ICON_PATHS("\"$i\"") + " 2>/dev/null | head -1); fi; " +
+  "case \"$p\" in *.png|*.svg) [ \"$(wc -c < \"$p\")\" -le 20000 ] && echo \"$k ${p##*.} $(base64 -w0 \"$p\")\";; esac; done; true";
+const SAFE_KEY = /^[a-z0-9][a-z0-9._+-]{0,40}$/;
 const ICON_CHECK = "cd icons && ls *.svg && echo '<<colour>>' && grep -lE 'fill=\"#|fill:#|stop-color|fill=\"url' *.svg";
 
 /** Whether a layout block of this mod is on screen: no hidden ancestor, and each stack shows its branch. */
@@ -90,6 +105,10 @@ export default class Resources extends View {
     this.hist = [];              // this computer's last HISTORY samples: { mem, cpu } as shares of the machine
     this.menuFor = null;         // the process row whose right-click menu is open
     this.ending = null;          // ... and whether it is asking "end it?"
+    this.endTree = false;        // ... for the process alone, or with everything it started
+    this.net = null;             // this computer's network speed: { down, up } bytes a second
+    // Alerts already told, as "<machine>|<key>", kept across restarts so a full disk is said once, not on every start.
+    try { this.alerted = new Set(JSON.parse(localStorage.getItem("alerted") ?? "[]")); } catch { this.alerted = new Set(); }
     this.tick(cx);
     cx.timer.every(EVERY_MS, (cx) => this.tick(cx));
   }
@@ -111,21 +130,85 @@ export default class Resources extends View {
     });
   }
 
-  /** One machine's process sample. `win`: true, false, or undefined to find out (sh first, then PowerShell). */
-  async sampleOn(on, win) {
+  /**
+   * One machine's sample. `win`: true, false, or undefined to find out (sh first, then PowerShell).
+   * `light`: the machine's figures only, no processes (for the alerts while nobody is looking).
+   */
+  async sampleOn(on, win, light = false) {
     const opts = { timeout: 10000, ...(on ? { on } : {}) };
     if (win !== true) {
-      const r = await exec("sh", ["-c", SAMPLE_SCRIPT], opts).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      const r = await exec("sh", ["-c", light ? LIGHT_SCRIPT : SAMPLE_SCRIPT], opts).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
       if (r.code === 0 && r.stdout.includes("<<sys>>")) return { sample: parseSample(r.stdout), win: false };
       if (win === false) throw new Error(r.stderr || "Process sample failed");
     }
-    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_SAMPLE_SCRIPT], opts);
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", light ? WIN_LIGHT_SCRIPT : WIN_SAMPLE_SCRIPT], opts);
     if (r.code !== 0) throw new Error(r.stderr || "Process sample failed");
     return { sample: parseWindowsSample(r.stdout), win: true };
   }
 
+  // Tells each new problem on a machine once (memory nearly full, a disk nearly full), and forgets it when it clears.
+  alert(name, sys) {
+    const label = name ?? "This computer", now = new Set(alertsOf(sys).map((a) => `${name ?? ""}|${a.key}`));
+    let changed = false;
+    for (const a of alertsOf(sys)) {
+      const key = `${name ?? ""}|${a.key}`;
+      if (this.alerted.has(key)) continue;
+      this.alerted.add(key); changed = true;
+      notify({ title: `${label}: ${a.key === "mem" ? "memory nearly full" : "disk nearly full"}`, body: a.text, level: "warning" });
+    }
+    for (const key of [...this.alerted]) if (key.startsWith(`${name ?? ""}|`) && !now.has(key)) { this.alerted.delete(key); changed = true; }
+    if (changed) try { localStorage.setItem("alerted", JSON.stringify([...this.alerted])); } catch { /* told again next start */ }
+  }
+
+  // With the panel hidden: once a minute, each machine's memory and disks (no process list), only to raise alerts.
+  lightTick(cx) {
+    if (this.lightBusy || Date.now() - (this.lightAt ?? 0) < LIGHT_EVERY_MS) return;
+    this.lightBusy = true;
+    this.lightAt = Date.now();
+    cx.spawn(async () => {
+      let names = [];
+      try { const ls = await exec("hc", ["ls", "--json"], { timeout: 5000 }); if (ls.code === 0) names = remoteMachines(ls.stdout); } catch { /* this computer only */ }
+      await Promise.all([null, ...names].map(async (name) => {
+        try {
+          const { sample, win } = await this.sampleOn(name, name ? this.far.get(name)?.win : window()?.platform === "windows", true);
+          if (name && this.far.has(name)) this.far.get(name).win = win;
+          this.alert(name, sample.sys);
+        } catch { /* a machine that can't be read raises nothing */ }
+      }));
+      this.lightBusy = false;
+    });
+  }
+
+  // Icons for programs on another machine that this computer has none for: asked for once per program, saved beside the local ones.
+  fetchIcons(name, m, cx) {
+    if (m.win || m.iconBusy) return;
+    m.iconTried ??= new Set();
+    const want = [];
+    const walk = (n) => {
+      if (n.kind === "proc" && n.type !== "mcp" && SAFE_KEY.test(n.key) && !this.icons.has(n.key) && !this.appIcons.has(n.key) && !m.iconTried.has(n.key)) { m.iconTried.add(n.key); want.push(n.key); }
+      for (const c of n.children ?? []) walk(c);
+    };
+    for (const n of m.tree ?? []) walk(n);
+    if (!want.length) return;
+    m.iconBusy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("sh", ["-c", remoteIconsScript(want.slice(0, 60))], { timeout: 20000, on: name });
+        for (const line of r.stdout.split("\n")) {
+          const [key, ext, b64] = line.trim().split(" ");
+          if (!SAFE_KEY.test(key ?? "") || !/^(png|svg)$/.test(ext ?? "") || !/^[A-Za-z0-9+/=]+$/.test(b64 ?? "") || this.appIcons.has(key)) continue;
+          const file = `${key}.${ext}`;
+          const w = await exec("sh", ["-c", `mkdir -p '${APP_ICONS}' && printf %s '${b64}' | base64 -d > '${APP_ICONS}/${file}'`], { cwd: appHome(), timeout: 5000 });
+          if (w.code === 0) this.appIcons.set(key, file);
+        }
+        cx.notify();
+      } catch { /* glyphs stay */ }
+      m.iconBusy = false;
+    });
+  }
+
   tick(cx) {
-    if (!shown()) return;
+    if (!shown()) { this.lightTick(cx); return; }
     this.loadAppIcons(cx);
     this.tickFar(cx);
     const win = window()?.platform === "windows";
@@ -138,9 +221,12 @@ export default class Resources extends View {
         const now = Date.now();
         this.cpu = cpuOf(this.prevTicks, sample.procs, now - this.prevAt, sample.sys.hz);
         this.prevTicks = ticksOf(sample.procs);
+        this.net = netRate(this.prevNet, sample.sys.net, now - this.prevAt);
+        this.prevNet = sample.sys.net;
         this.prevAt = now;
         this.sample = sample;
         this.hist = pushHist(this.hist, sample.sys, this.cpu);
+        this.alert(null, sample.sys);
         // Built here, not in render: a draw that takes too long is cut off, and three machines' trees do.
         this.tree = withAges(withOthers(buildTree(list, sample.procs, this.cpu, spaces(), now), sample.procs, this.cpu));
         this.seq = (this.seq ?? 0) + 1;
@@ -182,12 +268,16 @@ export default class Resources extends View {
             m.cpu = cpuOf(m.prevTicks, sample.procs, started - m.prevAt, sample.sys.hz);
             m.prevTicks = ticksOf(sample.procs);
             m.hist = pushHist(m.hist ?? [], sample.sys, m.cpu);
+            m.net = netRate(m.prevNet, sample.sys.net, started - m.prevAt);
+            m.prevNet = sample.sys.net;
+            this.alert(name, sample.sys);
             Object.assign(m, { sample, win, error: null, tree: withAges(tagMachine(withOthers(buildTree(list, sample.procs, m.cpu, spaces(), started, name), sample.procs, m.cpu), name)) });
           } catch (e) {
             Object.assign(m, { error: String(e?.message ?? e).slice(0, 120), sample: null, tree: [], prevTicks: null });
           }
           m.prevAt = started;
           m.busy = false;
+          this.fetchIcons(name, m, cx);
           this.seq = (this.seq ?? 0) + 1;
           cx.notify();
         });
@@ -242,9 +332,9 @@ export default class Resources extends View {
       .children(hist.map((h) => div().w(2).h(Math.max(1, Math.round(Math.min(1, h[key]) * 8))).bg(color)));
   }
 
-  // Ends one process on the machine it is on, and says how it went.
-  end(n, at, cx) {
-    const cmd = killCommand(n.pid, at.win);
+  // Ends one process (or, with `tree`, it and everything it started) on the machine it is on, and says how it went.
+  end(n, at, cx, tree = false) {
+    const cmd = tree ? killTreeCommand(n.pid, at.win, at.procs) : killCommand(n.pid, at.win);
     this.menuFor = this.ending = null;
     cx.notify();
     if (!cmd) return;
@@ -262,18 +352,24 @@ export default class Resources extends View {
       .border(1).border_color(t.border).bg(t.raised).text_color(color).hover((s) => s.bg(t.hover)).on_click(action).child(label);
     const close = (_e, cx) => { this.menuFor = this.ending = null; cx.notify(); };
     const line = h_flex().id(`menu-${n.id}`).flex_none().h(30).pl(36 + depth * INDENT).pr(8).gap(5).items_center();
+    const ask = (tree) => (_e, cx) => { this.ending = n.id; this.endTree = tree; cx.notify(); };
+    // A process that isn't yours (a system service, another user's) says so in red before you end it.
+    const foreign = n.mine === false;
     if (this.ending === n.id) return line
-      .child(div().text_size(11).text_color(t.foreground).truncate().child(`End ${n.label} (pid ${n.pid})${at.on ? ` on ${at.on}` : ""}?`))
-      .child(item("yes", "End it", (_e, cx) => this.end(n, at, cx), t.blocked))
+      .child(div().text_size(11).text_color(foreign ? t.blocked : t.foreground).truncate()
+        .child(`${foreign ? "Not yours (system or another user). " : ""}End ${n.label} (pid ${n.pid})${this.endTree ? " and everything it started" : ""}${at.on ? ` on ${at.on}` : ""}?`))
+      .child(item("yes", "End it", (_e, cx) => this.end(n, at, cx, this.endTree), t.blocked))
       .child(item("no", "Cancel", close));
-    return line
+    return line.flex_wrap()
       .child(item("pid", "Copy PID", (e, cx) => { cx.write_to_clipboard(String(n.pid)); close(e, cx); }))
       .when(Boolean(n.args), (el) => el.child(item("cmd", "Copy command line", (e, cx) => { cx.write_to_clipboard(n.args); close(e, cx); })))
-      .when(Boolean(killCommand(n.pid, at.win)), (el) => el.child(item("end", "End process…", (_e, cx) => { this.ending = n.id; cx.notify(); }, t.blocked)))
+      .when(Boolean(killCommand(n.pid, at.win)), (el) => el
+        .child(item("end", "End process…", ask(false), t.blocked))
+        .child(item("tree", "End tree…", ask(true), t.blocked)))
       .child(item("x", "Close", close, t.muted));
   }
 
-  // `at`: the machine this row is on: { sys, cpu, hist, on, win }.
+  // `at`: the machine this row is on: { sys, cpu, hist, procs, on, win }.
   row({ node: n, depth, open, leaf }, t, at, paneTerms) {
     const sys = at.sys;
     const cpuColor = n.cpu >= 80 ? t.blocked : n.cpu >= 20 ? t.working : t.muted;
@@ -334,10 +430,10 @@ export default class Resources extends View {
     if (this.builtSeq !== this.seq) {
       // With ssh machines about, each machine is a parent row; alone, this computer's rows stay at the top level.
       // Short, so disk and GPU still fit a narrow panel; the row's tooltip has the whole line.
-      const used = (sys, cpu) => [`${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}%`, extras(sys), `${sys.cores} cores`].filter(Boolean).join(" · ");
+      const used = (sys, cpu, net) => [`${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}%`, extras(sys, net), `${sys.cores} cores`].filter(Boolean).join(" · ");
       this.full = this.far.size === 0 ? this.tree ?? [] : byMachine([
-        { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys, this.cpu) : this.error ?? "reading…", tree: this.tree ?? [] },
-        ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys, m.cpu) : "reading…"), tree: m.tree ?? [] })),
+        { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys, this.cpu, this.net) : this.error ?? "reading…", tree: this.tree ?? [] },
+        ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys, m.cpu, m.net) : "reading…"), tree: m.tree ?? [] })),
       ]);
       for (const n of this.full) if (n.kind === "machine") n.args = n.sub;
       this.builtSeq = this.seq;
@@ -365,12 +461,12 @@ export default class Resources extends View {
     const sum = sumOf("sessions"), other = sumOf("other");
     const sys = this.sample?.sys;
     // Rows come machine by machine; with no ssh machines they are all this computer's.
-    const here = { sys, cpu: this.cpu, hist: this.hist, on: null, win: window()?.platform === "windows" };
-    const atOf = (id) => { const name = id.slice(8), m = this.far.get(name); return name ? { sys: m?.sample?.sys, cpu: m?.cpu, hist: m?.hist, on: name, win: Boolean(m?.win) } : here; };
+    const here = { sys, cpu: this.cpu, hist: this.hist, procs: this.sample?.procs, on: null, win: window()?.platform === "windows" };
+    const atOf = (id) => { const name = id.slice(8), m = this.far.get(name); return name ? { sys: m?.sample?.sys, cpu: m?.cpu, hist: m?.hist, procs: m?.sample?.procs, on: name, win: Boolean(m?.win) } : here; };
     let at = here;
     const topKey = this.sort === "cpu" ? "cpu" : "mem";
     if (this.topKey !== `${this.builtSeq}:${topKey}`) { this.tops = topProcs(full, topKey); this.topKey = `${this.builtSeq}:${topKey}`; }
-    const disk = sys ? extras(sys) : "";
+    const disk = sys ? extras(sys, this.net) : "";
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
       .border(1).border_color(on ? t.accent : t.border).bg(on ? t.selected : t.surface).text_color(on ? t.foreground : t.muted)
       .hover((s) => s.bg(t.hover)).on_click(action).child(label);
