@@ -331,8 +331,35 @@ function sessionTree(terminals, procs, cpu, spaces, now, machine) {
   }).sort(byMem);
 }
 
-/** Which top-level filter group a row is in: "services", "detached" or "sessions". */
-export const groupOf = (n) => n.group ?? (n.id === "space:services" ? "services" : n.id === "space:detached" ? "detached" : "sessions");
+/**
+ * The tree plus "Other programs": every process in no terminal, service or detached row (browsers, the desktop,
+ * system services, other users), folded by program. Rows are flat and carry only their own figures, so nothing counts twice.
+ */
+export function withOthers(tree, procs, cpu) {
+  const seen = new Set();
+  const walk = (n) => { if (n.pid) seen.add(n.pid); for (const c of n.children ?? []) walk(c); };
+  tree.forEach(walk);
+  const byKey = new Map();
+  for (const p of procs.values()) {
+    if (seen.has(p.pid) || !p.rss) continue; // no resident memory: a kernel thread
+    const kind = kindOf(p.comm, p.args), key = kind.key || "unknown";
+    push(byKey, key, {
+      id: `proc:${p.pid}`, kind: "proc", pid: p.pid, type: kind.type, key, color: colorOf(kind), label: kind.label || key,
+      sub: `pid ${p.pid}`, args: p.args, ageS: p.ageS ?? 0, mem: p.rss, cpu: cpu.get(p.pid) ?? 0, children: [],
+    });
+  }
+  const nodes = [...byKey].map(([key, list]) => (list.length === 1 ? list[0] : {
+    id: `grp:other:${key}`, kind: "group", type: key, key, color: list[0].color, label: `${key} ×${list.length}`, sub: "", ...total(list), children: list.sort(byMem),
+  })).sort(byMem);
+  return nodes.length ? [...tree, { id: "space:other", kind: "space", label: "Other programs", sub: "everything else on this machine", status: null, ...total(nodes), children: nodes }] : tree;
+}
+
+/** Live CPU as a share of the whole machine (0 to 100), from the per-process figures. */
+export const machineCpu = (cpu, cores) => Math.min(100, [...(cpu?.values() ?? [])].reduce((a, b) => a + b, 0) / Math.max(1, cores));
+
+const TOP = { "space:services": "services", "space:detached": "detached", "space:other": "other" };
+/** Which top-level filter group a row is in: "services", "detached", "other" or "sessions". */
+export const groupOf = (n) => n.group ?? TOP[n.id] ?? "sessions";
 
 /**
  * Marks one machine's tree as that machine's: every id gets the machine in front (pids and "Background" repeat

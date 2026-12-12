@@ -4,14 +4,14 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { appHome, exec, focused, layout, panes, props, run, spaces, terminals, theme, window } from "herdr";
-import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, filterTree, groupOf, jumpOf, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges } from "./res.js";
+import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, filterTree, groupOf, jumpOf, machineCpu, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges, withOthers } from "./res.js";
 
 const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
 const FAR_EVERY_MS = 10000; // a sample over ssh is a few hundred KB each time
 const INDENT = 14;
 const SORT_KEYS = [["mem", "Memory"], ["cpu", "CPU"], ["age", "Age"], ["name", "Name"]];
-const GROUPS = [["sessions", "Sessions"], ["services", "Services"], ["detached", "Detached"]];
+const GROUPS = [["sessions", "Sessions"], ["services", "Services"], ["detached", "Detached"], ["other", "Other programs"]];
 const BIG = 100 * 1024 ** 2;
 const ICON_CHECK = "cd icons && ls *.svg && echo '<<colour>>' && grep -lE 'fill=\"#|fill:#|stop-color|fill=\"url' *.svg";
 
@@ -49,6 +49,7 @@ export default class Resources extends View {
     this.sort = SORT_KEYS.some(([k]) => k === saved.sort) ? saved.sort : "mem";
     this.reverse = Boolean(saved.reverse);
     this.groups = new Set(Array.isArray(saved.groups) ? saved.groups : GROUPS.map(([k]) => k));
+    if (saved.other === undefined) this.groups.add("other"); // saved before Other programs existed: show it
     this.big = Boolean(saved.big);
     this.search = InputState.new({ placeholder: "Search name, pid, command…" });
     this.search.on("change", (_e, cx) => cx.notify());
@@ -95,7 +96,7 @@ export default class Resources extends View {
         this.prevAt = now;
         this.sample = sample;
         // Built here, not in render: a draw that takes too long is cut off, and three machines' trees do.
-        this.tree = withAges(buildTree(list, sample.procs, this.cpu, spaces(), now));
+        this.tree = withAges(withOthers(buildTree(list, sample.procs, this.cpu, spaces(), now), sample.procs, this.cpu));
         this.seq = (this.seq ?? 0) + 1;
         this.error = null;
       } catch (e) {
@@ -134,7 +135,7 @@ export default class Resources extends View {
             const { sample, win } = await this.sampleOn(name, m.win);
             m.cpu = cpuOf(m.prevTicks, sample.procs, started - m.prevAt, sample.sys.hz);
             m.prevTicks = ticksOf(sample.procs);
-            Object.assign(m, { sample, win, error: null, tree: withAges(tagMachine(buildTree(list, sample.procs, m.cpu, spaces(), started, name), name)) });
+            Object.assign(m, { sample, win, error: null, tree: withAges(tagMachine(withOthers(buildTree(list, sample.procs, m.cpu, spaces(), started, name), sample.procs, m.cpu), name)) });
           } catch (e) {
             Object.assign(m, { error: String(e?.message ?? e).slice(0, 120), sample: null, tree: [], prevTicks: null });
           }
@@ -148,7 +149,7 @@ export default class Resources extends View {
   }
 
   remember() {
-    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], big: this.big })); } catch { /* not remembered */ }
+    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], other: this.groups.has("other"), big: this.big })); } catch { /* not remembered */ }
   }
 
   toggle(id, cx) {
@@ -226,10 +227,10 @@ export default class Resources extends View {
     // The trees are built when a sample lands; this only joins them.
     if (this.builtSeq !== this.seq) {
       // With ssh machines about, each machine is a parent row; alone, this computer's rows stay at the top level.
-      const used = (sys) => `${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · ${sys.cores} cores`;
+      const used = (sys, cpu) => `${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}% of ${sys.cores} cores`;
       this.full = this.far.size === 0 ? this.tree ?? [] : byMachine([
-        { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys) : this.error ?? "reading…", tree: this.tree ?? [] },
-        ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys) : "reading…"), tree: m.tree ?? [] })),
+        { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys, this.cpu) : this.error ?? "reading…", tree: this.tree ?? [] },
+        ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys, m.cpu) : "reading…"), tree: m.tree ?? [] })),
       ]);
       this.builtSeq = this.seq;
       this.viewKey = null;
@@ -253,6 +254,7 @@ export default class Resources extends View {
     const paneTerms = new Set(panes().map((p) => p.terminal).filter(Boolean));
     const sessions = full.flatMap((n) => (n.kind === "machine" ? n.children : [n])).filter((n) => groupOf(n) === "sessions");
     const sum = sessions.reduce((a, n) => ({ mem: a.mem + n.mem, cpu: a.cpu + n.cpu }), { mem: 0, cpu: 0 });
+    const other = (this.tree ?? []).find((n) => groupOf(n) === "other");
     const sys = this.sample?.sys;
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
       .border(1).border_color(on ? t.accent : t.border).bg(on ? t.selected : t.surface).text_color(on ? t.foreground : t.muted)
@@ -274,9 +276,9 @@ export default class Resources extends View {
         .child(button("expand", "Expand all", (_e, cx) => { this.expanded = new Set(allIds(tree)); cx.notify(); }))
         .child(button("collapse", "Collapse", (_e, cx) => { this.expanded = new Set(); cx.notify(); })))
       .when(Boolean(sys), (el) => el.child(h_flex().flex_none().px(12).py(6).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(div().text_size(11).text_color(t.muted).child(`Sessions ${bytes(sum.mem)} · ${Math.round(sum.cpu)}% CPU`))
+        .child(div().text_size(11).text_color(t.muted).child(`Sessions ${bytes(sum.mem)} · ${Math.round(sum.cpu)}%${other ? `   Other ${bytes(other.mem)} · ${Math.round(other.cpu)}%` : ""}`))
         .child(div().flex_1())
-        .child(div().text_size(11).text_color(t.dim).child(`This computer ${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · ${sys.cores} cores`))))
+        .child(div().text_size(11).text_color(t.dim).child(`This computer ${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(this.cpu, sys.cores))}% of ${sys.cores} cores`))))
       .child(v_flex().flex_none().px(10).py(6).gap(6).border_b(1).border_color(t.border)
         .child(h_flex().gap(6).items_center()
           .child(div().id("res-search").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border(1).border_color(query ? t.accent : t.border).bg(t.raised).cursor_text()
@@ -300,6 +302,6 @@ export default class Resources extends View {
         ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.map((r) => this.row(r, t, memMax, paneTerms)))
         : div().flex_1().p(14).text_size(12.5).text_color(t.muted).child(this.error ? `Couldn't read processes: ${this.error}` : !this.sample && !full.length ? "Reading processes…" : query || this.big || this.groups.size < GROUPS.length ? "Nothing matches." : "No terminals."))
       .child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)
-        .child("CPU is % of one core. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
+        .child("CPU on a row is % of one core; the machine figure is % of all cores. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
   }
 }
