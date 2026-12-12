@@ -51,6 +51,7 @@ export default class Resources extends View {
     this.groups = new Set(Array.isArray(saved.groups) ? saved.groups : GROUPS.map(([k]) => k));
     if (saved.other === undefined) this.groups.add("other"); // saved before Other programs existed: show it
     this.big = Boolean(saved.big);
+    this.cmd = Boolean(saved.cmd);
     this.search = InputState.new({ placeholder: "Search name, pid, command…" });
     this.search.on("change", (_e, cx) => cx.notify());
     cx.spawn(async (cx) => {
@@ -149,7 +150,7 @@ export default class Resources extends View {
   }
 
   remember() {
-    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], other: this.groups.has("other"), big: this.big })); } catch { /* not remembered */ }
+    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], other: this.groups.has("other"), big: this.big, cmd: this.cmd })); } catch { /* not remembered */ }
   }
 
   toggle(id, cx) {
@@ -192,7 +193,9 @@ export default class Resources extends View {
     const ageColor = lvl === "old" ? t.blocked : lvl === "day" ? t.working : t.muted;
     const share = memMax ? Math.max(0.01, n.mem / memMax) : 0;
     const strong = n.kind === "space" || n.kind === "term";
-    return h_flex().id(`r-${n.id}`).flex_none().h(n.sub ? 34 : 26).pl(6 + depth * INDENT).pr(8).gap(6).items_center().rounded(5)
+    // With command lines on, a process shows its pid and full command; the row cuts it short and the tooltip has it all.
+    const sub = this.cmd && n.kind === "proc" && n.args ? `${n.pid} · ${n.args}` : n.sub;
+    return h_flex().id(`r-${n.id}`).flex_none().h(sub ? 34 : 26).pl(6 + depth * INDENT).pr(8).gap(6).items_center().rounded(5)
       .hover((s) => s.bg(t.hover))
       .when(Boolean(n.args), (el) => el.tooltip(n.args))
       .on_click((e, cx) => {
@@ -213,7 +216,7 @@ export default class Resources extends View {
           .when(Boolean(n.status) && n.status !== "idle", (el) => el.child(n.status === "working"
             ? svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)
             : div().size(6).rounded(3).flex_none().bg(t[n.status] ?? t.dim))))
-        .when(Boolean(n.sub), (el) => el.child(div().truncate().text_size(10).text_color(t.dim).child(n.sub))))
+        .when(Boolean(sub), (el) => el.child(div().truncate().text_size(10).text_color(t.dim).child(sub))))
       .child(this.jump(n, t, paneTerms))
       .child(div().relative().w(46).h(4).flex_none().rounded(2).bg(t.raised)
         .child(div().absolute().top(0).left(0).h(4).rounded(2).bg(n.color ?? t.working).w(`${Math.round(share * 100)}%`).transition("width", 300)))
@@ -292,7 +295,8 @@ export default class Resources extends View {
             if (this.groups.has(k)) this.groups.delete(k); else this.groups.add(k);
             this.remember(); cx.notify();
           })))
-          .child(chip("big", "≥ 100 MB", this.big, (_e, cx) => { this.big = !this.big; this.remember(); cx.notify(); }))))
+          .child(chip("big", "≥ 100 MB", this.big, (_e, cx) => { this.big = !this.big; this.remember(); cx.notify(); }))
+          .child(chip("cmd", "Command lines", this.cmd, (_e, cx) => { this.cmd = !this.cmd; this.remember(); cx.notify(); }))))
       .when(rows.length > 0, (el) => el.child(h_flex().flex_none().pl(10).pr(14).pt(4).gap(6).items_center().text_size(10).text_color(t.dim)
         .child(heading("name", "Name", (d) => d.flex_1().pl(32)))
         .child(div().w(72).flex_none())
