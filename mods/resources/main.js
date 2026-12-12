@@ -252,9 +252,10 @@ export default class Resources extends View {
     const rows = visibleRows(tree, query ? new Set([...this.expanded, ...open]) : this.expanded);
     const memMax = Math.max(0, ...tree.map((n) => n.mem));
     const paneTerms = new Set(panes().map((p) => p.terminal).filter(Boolean));
-    const sessions = full.flatMap((n) => (n.kind === "machine" ? n.children : [n])).filter((n) => groupOf(n) === "sessions");
-    const sum = sessions.reduce((a, n) => ({ mem: a.mem + n.mem, cpu: a.cpu + n.cpu }), { mem: 0, cpu: 0 });
-    const other = (this.tree ?? []).find((n) => groupOf(n) === "other");
+    // Both figures cover every machine listed, so they compare like for like.
+    const top = full.flatMap((n) => (n.kind === "machine" ? n.children : [n]));
+    const sumOf = (g) => top.filter((n) => groupOf(n) === g).reduce((a, n) => ({ mem: a.mem + n.mem, cpu: a.cpu + n.cpu }), { mem: 0, cpu: 0 });
+    const sum = sumOf("sessions"), other = sumOf("other");
     const sys = this.sample?.sys;
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
       .border(1).border_color(on ? t.accent : t.border).bg(on ? t.selected : t.surface).text_color(on ? t.foreground : t.muted)
@@ -276,7 +277,7 @@ export default class Resources extends View {
         .child(button("expand", "Expand all", (_e, cx) => { this.expanded = new Set(allIds(tree)); cx.notify(); }))
         .child(button("collapse", "Collapse", (_e, cx) => { this.expanded = new Set(); cx.notify(); })))
       .when(Boolean(sys), (el) => el.child(h_flex().flex_none().px(12).py(6).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(div().text_size(11).text_color(t.muted).child(`Sessions ${bytes(sum.mem)} · ${Math.round(sum.cpu)}%${other ? `   Other ${bytes(other.mem)} · ${Math.round(other.cpu)}%` : ""}`))
+        .child(div().text_size(11).text_color(t.muted).child(`Sessions ${bytes(sum.mem)} · ${Math.round(sum.cpu)}%${other.mem ? `   Other ${bytes(other.mem)} · ${Math.round(other.cpu)}%` : ""}`))
         .child(div().flex_1())
         .child(div().text_size(11).text_color(t.dim).child(`This computer ${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(this.cpu, sys.cores))}% of ${sys.cores} cores`))))
       .child(v_flex().flex_none().px(10).py(6).gap(6).border_b(1).border_color(t.border)
