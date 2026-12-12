@@ -13,6 +13,16 @@ const INDENT = 14;
 const SORT_KEYS = [["mem", "Memory"], ["cpu", "CPU"], ["age", "Age"], ["name", "Name"]];
 const GROUPS = [["sessions", "Sessions"], ["services", "Services"], ["detached", "Detached"], ["other", "Other programs"]];
 const BIG = 100 * 1024 ** 2;
+const APP_ICONS = "data/resources-icons"; // under the app's folder, where image() can read them
+const APP_ICONS_EVERY_MS = 5 * 60000;
+// Windows: saves each running program's own icon once as <first word of its name>.png (the key kindOf gives it), then lists them.
+// shortcut: Windows only, Linux and macOS rows keep the shipped glyphs; add a .desktop lookup when a Linux window wants it.
+const APP_ICONS_SCRIPT =
+  "Add-Type -AssemblyName System.Drawing; $d='" + APP_ICONS + "'; New-Item -ItemType Directory -Force $d | Out-Null; " +
+  "Get-Process | Where-Object Path | Group-Object { ($_.Name -split '[\\s/:]')[0].ToLower() } | ForEach-Object { " +
+  "$f=Join-Path (Get-Location) (Join-Path $d ($_.Name + '.png')); if (-not (Test-Path -LiteralPath $f)) { try { " +
+  "[Drawing.Icon]::ExtractAssociatedIcon($_.Group[0].Path).ToBitmap().Save($f, [Drawing.Imaging.ImageFormat]::Png) } catch {} } }; " +
+  "(Get-ChildItem $d -Filter *.png).BaseName";
 const ICON_CHECK = "cd icons && ls *.svg && echo '<<colour>>' && grep -lE 'fill=\"#|fill:#|stop-color|fill=\"url' *.svg";
 
 /** Whether a layout block of this mod is on screen: no hidden ancestor, and each stack shows its branch. */
@@ -64,8 +74,23 @@ export default class Resources extends View {
       } catch { /* no icons folder: tiles show without glyphs */ }
       cx.notify();
     });
+    this.appIcons = new Set();   // programs whose own icon is saved under APP_ICONS
+    this.loadAppIcons(cx);
+    cx.timer.every(APP_ICONS_EVERY_MS, (cx) => this.loadAppIcons(cx));
     this.tick(cx);
     cx.timer.every(EVERY_MS, (cx) => this.tick(cx));
+  }
+
+  // New programs get their icon on the next pass; a failure just leaves the glyphs.
+  loadAppIcons(cx) {
+    if (window()?.platform !== "windows" || !shown()) return;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", APP_ICONS_SCRIPT], { cwd: appHome(), timeout: 30000 });
+        this.appIcons = new Set(r.stdout.split("\n").map((l) => l.trim()).filter(Boolean));
+        cx.notify();
+      } catch { /* keep what we had */ }
+    });
   }
 
   /** One machine's process sample. `win`: true, false, or undefined to find out (sh first, then PowerShell). */
@@ -170,6 +195,8 @@ export default class Resources extends View {
       return box(t.raised).child(svg(n.kind === "space" ? "mods/resources/space.svg" : "mods/resources/tab.svg").size(11).text_color(t.muted));
     }
     const key = n.type === "mcp" ? "mcp" : n.key;
+    // A program Herdr ships no glyph for shows its own icon, on a plain tile so its colours read.
+    if (key !== "mcp" && !this.icons.has(key) && this.appIcons.has(key)) return box(t.raised).child(image(`${APP_ICONS}/${key}.png`).size(14));
     const icon = key === "mcp" ? "mods/resources/mcp.svg" : this.icons.has(key) ? `icons/${key}.svg` : "icons/program.svg";
     return box(n.color).child(this.coloured.has(key) ? image(icon).size(11) : svg(icon).size(11).text_color("#ffffff"));
   }
