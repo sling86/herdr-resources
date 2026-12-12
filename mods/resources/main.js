@@ -215,11 +215,13 @@ export default class Resources extends View {
       .child(svg(j.kind === "peek" ? "mods/resources/peek.svg" : "mods/resources/go.svg").size(12));
   }
 
-  row({ node: n, depth, open, leaf }, t, memMax, paneTerms) {
+  // `sys`: the memory figures of the machine this row is on, so a bar is a share of that machine's memory.
+  row({ node: n, depth, open, leaf }, t, sys, paneTerms) {
     const cpuColor = n.cpu >= 80 ? t.blocked : n.cpu >= 20 ? t.working : t.muted;
     const lvl = ageLevel(n.ageS ?? 0);
     const ageColor = lvl === "old" ? t.blocked : lvl === "day" ? t.working : t.muted;
-    const share = memMax ? Math.max(0.01, n.mem / memMax) : 0;
+    // A machine's own bar is what it has in use (from the OS, not the sum of its rows, which counts shared pages twice).
+    const share = sys?.memTotal ? Math.min(1, Math.max(0.01, (n.kind === "machine" ? sys.memTotal - sys.memAvail : n.mem) / sys.memTotal)) : 0;
     const strong = n.kind === "space" || n.kind === "term";
     // With command lines on, a process shows its pid and full command; the row cuts it short and the tooltip has it all.
     const sub = this.cmd && n.kind === "proc" && n.args ? `${n.pid} · ${n.args}` : n.sub;
@@ -281,13 +283,13 @@ export default class Resources extends View {
     const { tree, open } = this.view ?? { tree: [], open: new Set() };
     // While searching, the path to every match opens by itself; clearing the search puts back what was open.
     const rows = visibleRows(tree, query ? new Set([...this.expanded, ...open]) : this.expanded);
-    const memMax = Math.max(0, ...tree.map((n) => n.mem));
     const paneTerms = new Set(panes().map((p) => p.terminal).filter(Boolean));
     // Both figures cover every machine listed, so they compare like for like.
     const top = full.flatMap((n) => (n.kind === "machine" ? n.children : [n]));
     const sumOf = (g) => top.filter((n) => groupOf(n) === g).reduce((a, n) => ({ mem: a.mem + n.mem, cpu: a.cpu + n.cpu }), { mem: 0, cpu: 0 });
     const sum = sumOf("sessions"), other = sumOf("other");
     const sys = this.sample?.sys;
+    let rowSys = sys; // rows come machine by machine; with no ssh machines they are all this computer's
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
       .border(1).border_color(on ? t.accent : t.border).bg(on ? t.selected : t.surface).text_color(on ? t.foreground : t.muted)
       .hover((s) => s.bg(t.hover)).on_click(action).child(label);
@@ -332,9 +334,12 @@ export default class Resources extends View {
         .child(heading("cpu", "CPU", (d) => d.w(42).flex_none().justify_end()))
         .child(heading("age", "Age", (d) => d.w(36).flex_none().justify_end()))))
       .child(rows.length
-        ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.map((r) => this.row(r, t, memMax, paneTerms)))
+        ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.map((r) => {
+            if (r.node.kind === "machine") rowSys = r.node.id === "machine:" ? sys : this.far.get(r.node.id.slice(8))?.sample?.sys;
+            return this.row(r, t, rowSys, paneTerms);
+          }))
         : div().flex_1().p(14).text_size(12.5).text_color(t.muted).child(this.error ? `Couldn't read processes: ${this.error}` : !this.sample && !full.length ? "Reading processes…" : query || this.big || this.groups.size < GROUPS.length ? "Nothing matches." : "No terminals."))
       .child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)
-        .child("CPU on a row is % of one core; the machine figure is % of all cores. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
+        .child("CPU on a row is % of one core; the machine figure is % of all cores. A bar is a share of that machine's memory. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
   }
 }
