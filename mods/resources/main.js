@@ -3,8 +3,8 @@
 // `hc get` once per live terminal. Icons and tiles follow Herdr's program table.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { appHome, exec, focused, layout, panes, props, run, spaces, terminals, theme, window } from "herdr";
-import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, filterTree, groupOf, jumpOf, machineCpu, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges, withOthers } from "./res.js";
+import { appHome, exec, focused, layout, notify, panes, props, run, spaces, terminals, theme, window } from "herdr";
+import { SAMPLE_SCRIPT, WIN_SAMPLE_SCRIPT, age, ageLevel, allIds, buildTree, byMachine, bytes, cpuOf, extras, filterTree, killCommand, topProcs, groupOf, jumpOf, machineCpu, parseSample, parseWindowsSample, refreshTerminals, remoteMachines, sortTree, tagMachine, ticksOf, visibleRows, withAges, withOthers } from "./res.js";
 
 const EVERY_MS = 3000;
 const WIN_EVERY_MS = 10000; // one Windows sample costs ~2 s of PowerShell + CIM
@@ -22,7 +22,16 @@ const APP_ICONS_SCRIPT =
   "Get-Process | Where-Object Path | Group-Object { ($_.Name -split '[\\s/:]')[0].ToLower() } | ForEach-Object { " +
   "$f=Join-Path (Get-Location) (Join-Path $d ($_.Name + '.png')); if (-not (Test-Path -LiteralPath $f)) { try { " +
   "[Drawing.Icon]::ExtractAssociatedIcon($_.Group[0].Path).ToBitmap().Save($f, [Drawing.Imaging.ImageFormat]::Png) } catch {} } }; " +
-  "(Get-ChildItem $d -Filter *.png).BaseName";
+  "(Get-ChildItem $d -Filter *.png).Name";
+// Linux: each installed app's .desktop file names its program and icon; the icon is copied once as <program>.<png|svg>.
+const LINUX_ICONS_SCRIPT =
+  "d='" + APP_ICONS + "'; mkdir -p \"$d\"; for f in /usr/share/applications/*.desktop \"$HOME\"/.local/share/applications/*.desktop /var/lib/flatpak/exports/share/applications/*.desktop; do " +
+  "[ -f \"$f\" ] || continue; e=$(sed -n 's/^Exec=//p' \"$f\" | head -1); e=${e%% *}; k=$(basename \"$e\" | tr 'A-Z' 'a-z'); i=$(sed -n 's/^Icon=//p' \"$f\" | head -1); " +
+  "[ -n \"$k\" ] && [ -n \"$i\" ] || continue; ls \"$d/$k\".* >/dev/null 2>&1 && continue; " +
+  "if [ -f \"$i\" ]; then p=$i; else p=$(ls /usr/share/icons/hicolor/48x48/apps/\"$i\".png /usr/share/icons/hicolor/64x64/apps/\"$i\".png /usr/share/icons/hicolor/scalable/apps/\"$i\".svg " +
+  "/usr/share/pixmaps/\"$i\".png /usr/share/pixmaps/\"$i\".svg 2>/dev/null | head -1); fi; " +
+  "case \"$p\" in *.png|*.svg) cp \"$p\" \"$d/$k.${p##*.}\";; esac; done; ls \"$d\"";
+const HISTORY = 24; // samples kept per machine for the little history lines
 const ICON_CHECK = "cd icons && ls *.svg && echo '<<colour>>' && grep -lE 'fill=\"#|fill:#|stop-color|fill=\"url' *.svg";
 
 /** Whether a layout block of this mod is on screen: no hidden ancestor, and each stack shows its branch. */
@@ -39,6 +48,8 @@ function shown() {
   // An overlay window is only alive while it's up; a layout block (the side panel) can be hidden.
   return Boolean(props()?.overlay) || blockShown(layout());
 }
+
+const pushHist = (hist, sys, cpu) => [...hist, { mem: sys.memTotal ? (sys.memTotal - sys.memAvail) / sys.memTotal : 0, cpu: machineCpu(cpu, sys.cores) / 100 }].slice(-HISTORY);
 
 export default class Resources extends View {
   init(_props, cx) {
@@ -62,6 +73,7 @@ export default class Resources extends View {
     if (saved.other === undefined) this.groups.add("other"); // saved before Other programs existed: show it
     this.big = Boolean(saved.big);
     this.cmd = Boolean(saved.cmd);
+    this.top = saved.top !== false;
     this.search = InputState.new({ placeholder: "Search name, pid, command…" });
     this.search.on("change", (_e, cx) => cx.notify());
     cx.spawn(async (cx) => {
@@ -74,7 +86,10 @@ export default class Resources extends View {
       } catch { /* no icons folder: tiles show without glyphs */ }
       cx.notify();
     });
-    this.appIcons = new Set();   // programs whose own icon is saved under APP_ICONS
+    this.appIcons = new Map();   // program → its own icon's file name under APP_ICONS
+    this.hist = [];              // this computer's last HISTORY samples: { mem, cpu } as shares of the machine
+    this.menuFor = null;         // the process row whose right-click menu is open
+    this.ending = null;          // ... and whether it is asking "end it?"
     this.tick(cx);
     cx.timer.every(EVERY_MS, (cx) => this.tick(cx));
   }
@@ -82,12 +97,15 @@ export default class Resources extends View {
   // Called from tick, so it runs as soon as the panel is looked at (a hidden panel at start-up used to wait 5 minutes).
   // New programs get their icon on the next pass; a failure just leaves the glyphs.
   loadAppIcons(cx) {
-    if (window()?.platform !== "windows" || Date.now() - (this.appIconsAt ?? 0) < APP_ICONS_EVERY_MS) return;
+    const os = window()?.platform;
+    if ((os !== "windows" && os !== "linux") || Date.now() - (this.appIconsAt ?? 0) < APP_ICONS_EVERY_MS) return;
     this.appIconsAt = Date.now();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", APP_ICONS_SCRIPT], { cwd: appHome(), timeout: 30000 });
-        this.appIcons = new Set(r.stdout.split("\n").map((l) => l.trim()).filter(Boolean));
+        const r = os === "windows"
+          ? await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", APP_ICONS_SCRIPT], { cwd: appHome(), timeout: 30000 })
+          : await exec("sh", ["-c", LINUX_ICONS_SCRIPT], { cwd: appHome(), timeout: 30000 });
+        this.appIcons = new Map(r.stdout.split("\n").map((l) => l.trim()).filter(Boolean).map((file) => [file.replace(/\.[^.]+$/, ""), file]));
         cx.notify();
       } catch { /* keep what we had */ }
     });
@@ -122,6 +140,7 @@ export default class Resources extends View {
         this.prevTicks = ticksOf(sample.procs);
         this.prevAt = now;
         this.sample = sample;
+        this.hist = pushHist(this.hist, sample.sys, this.cpu);
         // Built here, not in render: a draw that takes too long is cut off, and three machines' trees do.
         this.tree = withAges(withOthers(buildTree(list, sample.procs, this.cpu, spaces(), now), sample.procs, this.cpu));
         this.seq = (this.seq ?? 0) + 1;
@@ -162,6 +181,7 @@ export default class Resources extends View {
             const { sample, win } = await this.sampleOn(name, m.win);
             m.cpu = cpuOf(m.prevTicks, sample.procs, started - m.prevAt, sample.sys.hz);
             m.prevTicks = ticksOf(sample.procs);
+            m.hist = pushHist(m.hist ?? [], sample.sys, m.cpu);
             Object.assign(m, { sample, win, error: null, tree: withAges(tagMachine(withOthers(buildTree(list, sample.procs, m.cpu, spaces(), started, name), sample.procs, m.cpu), name)) });
           } catch (e) {
             Object.assign(m, { error: String(e?.message ?? e).slice(0, 120), sample: null, tree: [], prevTicks: null });
@@ -176,7 +196,7 @@ export default class Resources extends View {
   }
 
   remember() {
-    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], other: this.groups.has("other"), big: this.big, cmd: this.cmd })); } catch { /* not remembered */ }
+    try { localStorage.setItem("view", JSON.stringify({ sort: this.sort, reverse: this.reverse, groups: [...this.groups], other: this.groups.has("other"), big: this.big, cmd: this.cmd, top: this.top })); } catch { /* not remembered */ }
   }
 
   toggle(id, cx) {
@@ -197,7 +217,7 @@ export default class Resources extends View {
     }
     const key = n.type === "mcp" ? "mcp" : n.key;
     // A program Herdr ships no glyph for shows its own icon, on a plain tile so its colours read.
-    if (key !== "mcp" && !this.icons.has(key) && this.appIcons.has(key)) return box(t.raised).child(image(`${APP_ICONS}/${key}.png`).size(14));
+    if (key !== "mcp" && !this.icons.has(key) && this.appIcons.has(key)) return box(t.raised).child(image(`${APP_ICONS}/${this.appIcons.get(key)}`).size(14));
     const icon = key === "mcp" ? "mods/resources/mcp.svg" : this.icons.has(key) ? `icons/${key}.svg` : "icons/program.svg";
     return box(n.color).child(this.coloured.has(key) ? image(icon).size(11) : svg(icon).size(11).text_color("#ffffff"));
   }
@@ -216,7 +236,46 @@ export default class Resources extends View {
   }
 
   // `sys`: the memory figures of the machine this row is on, so a bar is a share of that machine's memory.
-  row({ node: n, depth, open, leaf }, t, sys, paneTerms) {
+  // The last few minutes as thin bars, oldest on the left; a fixed width so rows line up while it fills.
+  spark(hist, key, color, t) {
+    return h_flex().flex_none().w(HISTORY * 2).h(8).items_end().justify_end().bg(t.raised).rounded(1)
+      .children(hist.map((h) => div().w(2).h(Math.max(1, Math.round(Math.min(1, h[key]) * 8))).bg(color)));
+  }
+
+  // Ends one process on the machine it is on, and says how it went.
+  end(n, at, cx) {
+    const cmd = killCommand(n.pid, at.win);
+    this.menuFor = this.ending = null;
+    cx.notify();
+    if (!cmd) return;
+    cx.spawn(async () => {
+      const r = await exec(cmd[0], cmd[1], { timeout: 10000, ...(at.on ? { on: at.on } : {}) }).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      notify(r.code === 0
+        ? { title: `Ended ${n.label}`, body: `pid ${n.pid}`, level: "success", timeout: 4000 }
+        : { title: `Couldn't end ${n.label}`, body: (r.stderr || r.stdout || "").trim().slice(0, 200) || `pid ${n.pid}`, level: "error" });
+    });
+  }
+
+  // The right-click menu, drawn as a line under its row: copy things, or end the process (asks first).
+  menu(n, depth, at, t) {
+    const item = (id, label, action, color = t.foreground) => div().id(`m-${id}-${n.id}`).px(8).h(22).flex().items_center().flex_none().rounded(6).text_size(11)
+      .border(1).border_color(t.border).bg(t.raised).text_color(color).hover((s) => s.bg(t.hover)).on_click(action).child(label);
+    const close = (_e, cx) => { this.menuFor = this.ending = null; cx.notify(); };
+    const line = h_flex().id(`menu-${n.id}`).flex_none().h(30).pl(36 + depth * INDENT).pr(8).gap(5).items_center();
+    if (this.ending === n.id) return line
+      .child(div().text_size(11).text_color(t.foreground).truncate().child(`End ${n.label} (pid ${n.pid})${at.on ? ` on ${at.on}` : ""}?`))
+      .child(item("yes", "End it", (_e, cx) => this.end(n, at, cx), t.blocked))
+      .child(item("no", "Cancel", close));
+    return line
+      .child(item("pid", "Copy PID", (e, cx) => { cx.write_to_clipboard(String(n.pid)); close(e, cx); }))
+      .when(Boolean(n.args), (el) => el.child(item("cmd", "Copy command line", (e, cx) => { cx.write_to_clipboard(n.args); close(e, cx); })))
+      .when(Boolean(killCommand(n.pid, at.win)), (el) => el.child(item("end", "End process…", (_e, cx) => { this.ending = n.id; cx.notify(); }, t.blocked)))
+      .child(item("x", "Close", close, t.muted));
+  }
+
+  // `at`: the machine this row is on: { sys, cpu, hist, on, win }.
+  row({ node: n, depth, open, leaf }, t, at, paneTerms) {
+    const sys = at.sys;
     const cpuColor = n.cpu >= 80 ? t.blocked : n.cpu >= 20 ? t.working : t.muted;
     const lvl = ageLevel(n.ageS ?? 0);
     const ageColor = lvl === "old" ? t.blocked : lvl === "day" ? t.working : t.muted;
@@ -224,6 +283,11 @@ export default class Resources extends View {
     // Rows under it are drawn on a square-root scale: 500 MB of 64 GB is under 1%, a sliver nobody can compare.
     const part = sys?.memTotal ? Math.min(1, (n.kind === "machine" ? sys.memTotal - sys.memAvail : n.mem) / sys.memTotal) : 0;
     const share = part ? Math.max(0.02, n.kind === "machine" ? part : Math.sqrt(part)) : 0;
+    // A machine nearly out of memory shows it: amber from 80% used, red from 90%.
+    const memColor = n.kind !== "machine" ? n.color ?? t.working : part >= 0.9 ? t.blocked : part >= 0.8 ? t.working : t.accent;
+    // CPU the same way: the machine's bar is its true load, a row's is its share of all cores, stretched.
+    const cpuPart = n.kind === "machine" ? machineCpu(at.cpu, sys?.cores ?? 1) / 100 : Math.min(1, n.cpu / ((sys?.cores ?? 1) * 100));
+    const cpuShare = cpuPart > 0.001 ? Math.max(0.04, n.kind === "machine" ? cpuPart : Math.sqrt(cpuPart)) : 0;
     const strong = n.kind === "space" || n.kind === "term";
     // With command lines on, a process shows its pid and full command; the row cuts it short and the tooltip has it all.
     const sub = this.cmd && n.kind === "proc" && n.args ? `${n.pid} · ${n.args}` : n.sub;
@@ -238,7 +302,9 @@ export default class Resources extends View {
       })
       .on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        cx.write_to_clipboard(n.pid ? String(n.pid) : n.address ? `hc read ${n.address}` : n.label);
+        // A process opens its menu (a second right-click shuts it); other rows copy as before.
+        if (n.kind === "proc") { this.menuFor = this.menuFor === n.id ? null : n.id; this.ending = null; cx.notify(); }
+        else cx.write_to_clipboard(n.address ? `hc read ${n.address}` : n.label);
       })
       .child(div().flex_none().size(12).when(!leaf, (el) => el.child(svg(open ? "mods/files/chevron-down.svg" : "mods/files/chevron-right.svg").size(12).text_color(t.dim))))
       .child(this.tile(n, t))
@@ -249,11 +315,16 @@ export default class Resources extends View {
             ? svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)
             : div().size(6).rounded(3).flex_none().bg(t[n.status] ?? t.dim))))
         .when(Boolean(sub), (el) => el.child(div().truncate().text_size(10).text_color(t.dim).child(sub))))
+      .when(n.kind === "machine" && Boolean(at.hist?.length), (el) => el.child(v_flex().id(`hist-${n.id}`).flex_none().gap(1).tooltip("Memory (top) and CPU (bottom) over the last few minutes")
+        .child(this.spark(at.hist, "mem", t.accent, t)).child(this.spark(at.hist, "cpu", t.working, t))))
       .child(this.jump(n, t, paneTerms))
       .child(div().relative().w(46).h(4).flex_none().rounded(2).bg(t.raised)
-        .child(div().absolute().top(0).left(0).h(4).rounded(2).bg(n.color ?? t.working).w(`${Math.round(share * 100)}%`).transition("width", 300)))
+        .child(div().absolute().top(0).left(0).h(4).rounded(2).bg(memColor).w(`${Math.round(share * 100)}%`).transition("width", 300)))
       .child(div().w(58).flex_none().text_size(11).text_color(t.foreground).text_right().child(bytes(n.mem)))
-      .child(div().w(42).flex_none().text_size(11).text_color(cpuColor).text_right().child(`${Math.round(n.cpu)}%`))
+      .child(v_flex().w(42).flex_none().items_end().gap(1)
+        .child(div().text_size(11).text_color(cpuColor).child(`${Math.round(n.cpu)}%`))
+        .child(div().relative().w(30).h(2).rounded(1).bg(t.raised)
+          .child(div().absolute().top(0).right(0).h(2).rounded(1).bg(cpuColor).w(`${Math.round(cpuShare * 100)}%`))))
       .child(div().w(36).flex_none().text_size(11).text_color(ageColor).text_right().child(n.ageS ? age(n.ageS) : ""));
   }
 
@@ -262,7 +333,7 @@ export default class Resources extends View {
     // The trees are built when a sample lands; this only joins them.
     if (this.builtSeq !== this.seq) {
       // With ssh machines about, each machine is a parent row; alone, this computer's rows stay at the top level.
-      const used = (sys, cpu) => `${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}% of ${sys.cores} cores`;
+      const used = (sys, cpu) => [`${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}% of ${sys.cores} cores`, extras(sys)].filter(Boolean).join(" · ");
       this.full = this.far.size === 0 ? this.tree ?? [] : byMachine([
         { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys, this.cpu) : this.error ?? "reading…", tree: this.tree ?? [] },
         ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys, m.cpu) : "reading…"), tree: m.tree ?? [] })),
@@ -291,7 +362,13 @@ export default class Resources extends View {
     const sumOf = (g) => top.filter((n) => groupOf(n) === g).reduce((a, n) => ({ mem: a.mem + n.mem, cpu: a.cpu + n.cpu }), { mem: 0, cpu: 0 });
     const sum = sumOf("sessions"), other = sumOf("other");
     const sys = this.sample?.sys;
-    let rowSys = sys; // rows come machine by machine; with no ssh machines they are all this computer's
+    // Rows come machine by machine; with no ssh machines they are all this computer's.
+    const here = { sys, cpu: this.cpu, hist: this.hist, on: null, win: window()?.platform === "windows" };
+    const atOf = (id) => { const name = id.slice(8), m = this.far.get(name); return name ? { sys: m?.sample?.sys, cpu: m?.cpu, hist: m?.hist, on: name, win: Boolean(m?.win) } : here; };
+    let at = here;
+    const topKey = this.sort === "cpu" ? "cpu" : "mem";
+    if (this.topKey !== `${this.builtSeq}:${topKey}`) { this.tops = topProcs(full, topKey); this.topKey = `${this.builtSeq}:${topKey}`; }
+    const disk = sys ? extras(sys) : "";
     const chip = (id, label, on, action) => div().id(id).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
       .border(1).border_color(on ? t.accent : t.border).bg(on ? t.selected : t.surface).text_color(on ? t.foreground : t.muted)
       .hover((s) => s.bg(t.hover)).on_click(action).child(label);
@@ -315,6 +392,18 @@ export default class Resources extends View {
         .child(div().text_size(11).text_color(t.muted).child(`Sessions ${bytes(sum.mem)} · ${Math.round(sum.cpu)}%${other.mem ? `   Other ${bytes(other.mem)} · ${Math.round(other.cpu)}%` : ""}`))
         .child(div().flex_1())
         .child(div().text_size(11).text_color(t.dim).child(`This computer ${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(this.cpu, sys.cores))}% of ${sys.cores} cores`))))
+      // Alone, this computer has no machine row, so its disk, GPU and history sit here.
+      .when(Boolean(sys) && this.far.size === 0, (el) => el.child(h_flex().flex_none().px(12).py(5).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(disk))
+        .child(div().text_size(10).text_color(t.dim).child("mem")).child(this.spark(this.hist, "mem", t.accent, t))
+        .child(div().text_size(10).text_color(t.dim).child("cpu")).child(this.spark(this.hist, "cpu", t.working, t))))
+      .when(this.top && (this.tops?.length ?? 0) > 0, (el) => el.child(h_flex().flex_none().px(10).py(5).gap(4).items_center().flex_wrap().border_b(1).border_color(t.border)
+        .child(div().text_size(10.5).text_color(t.dim).mr(2).child(topKey === "cpu" ? "Top CPU" : "Top memory"))
+        .children(this.tops.map(({ node: n, machine, value }) => div().id(`top-${n.id}`).px(7).h(20).flex().items_center().flex_none().rounded(10).text_size(11)
+          .border(1).border_color(t.border).bg(t.surface).text_color(t.foreground).hover((s) => s.bg(t.hover))
+          .tooltip(`${machine ? `${machine} · ` : ""}pid ${n.pid}${n.args ? ` · ${n.args}` : ""}. Click to find it.`)
+          .on_click((_e, cx) => { this.search.set_value(`pid ${n.pid}`); cx.notify(); })
+          .child(`${n.label.slice(0, 22)} ${topKey === "cpu" ? `${Math.round(value)}%` : bytes(value)}`)))))
       .child(v_flex().flex_none().px(10).py(6).gap(6).border_b(1).border_color(t.border)
         .child(h_flex().gap(6).items_center()
           .child(div().id("res-search").flex_1().min_w(0).h(26).px(8).flex().items_center().rounded(6).border(1).border_color(query ? t.accent : t.border).bg(t.raised).cursor_text()
@@ -328,6 +417,7 @@ export default class Resources extends View {
             this.remember(); cx.notify();
           })))
           .child(chip("big", "≥ 100 MB", this.big, (_e, cx) => { this.big = !this.big; this.remember(); cx.notify(); }))
+          .child(chip("top", "Top 5", this.top, (_e, cx) => { this.top = !this.top; this.remember(); cx.notify(); }))
           .child(chip("cmd", "Command lines", this.cmd, (_e, cx) => { this.cmd = !this.cmd; this.remember(); cx.notify(); }))))
       .when(rows.length > 0, (el) => el.child(h_flex().flex_none().pl(10).pr(14).pt(4).gap(6).items_center().text_size(10).text_color(t.dim)
         .child(heading("name", "Name", (d) => d.flex_1().pl(32)))
@@ -336,12 +426,13 @@ export default class Resources extends View {
         .child(heading("cpu", "CPU", (d) => d.w(42).flex_none().justify_end()))
         .child(heading("age", "Age", (d) => d.w(36).flex_none().justify_end()))))
       .child(rows.length
-        ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.map((r) => {
-            if (r.node.kind === "machine") rowSys = r.node.id === "machine:" ? sys : this.far.get(r.node.id.slice(8))?.sample?.sys;
-            return this.row(r, t, rowSys, paneTerms);
+        ? v_flex().id("res-list").flex_1().min_h(0).p(6).gap(1).overflow_y_scrollbar().children(rows.flatMap((r) => {
+            if (r.node.kind === "machine") at = atOf(r.node.id);
+            const line = this.row(r, t, at, paneTerms);
+            return this.menuFor === r.node.id ? [line, this.menu(r.node, r.depth, at, t)] : [line];
           }))
         : div().flex_1().p(14).text_size(12.5).text_color(t.muted).child(this.error ? `Couldn't read processes: ${this.error}` : !this.sample && !full.length ? "Reading processes…" : query || this.big || this.groups.size < GROUPS.length ? "Nothing matches." : "No terminals."))
       .child(div().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)
-        .child("CPU on a row is % of one core; the machine figure is % of all cores. A machine's bar is its memory in use; a row's bar is its share of that machine, stretched (square root) so small ones compare. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click copies the PID."));
+        .child("CPU on a row is % of one core; the machine figure is % of all cores. A machine's bar is its memory in use; a row's bar is its share of that machine, stretched (square root) so small ones compare. Memory is resident (shared pages count in each process). Age: amber after a day, red after 3. ↗ goes to it, the eye peeks. Right-click a process for its menu."));
   }
 }

@@ -4,7 +4,16 @@
 /** The one shell command a refresh runs: every process's stat line, then pid + full command line, then memory and cores. */
 export const SAMPLE_SCRIPT =
   "cat /proc/[0-9]*/stat 2>/dev/null; echo '<<cg>>'; grep -H '' /proc/[0-9]*/cgroup 2>/dev/null; echo '<<ps>>'; ps -eo pid=,uid=,args=; echo '<<sys>>'; " +
-  "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; nproc; getconf CLK_TCK; getconf PAGESIZE; id -u; cat /proc/uptime";
+  "grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; nproc; getconf CLK_TCK; getconf PAGESIZE; id -u; cat /proc/uptime; " +
+  "echo '<<df>>'; df -kP / /home 2>/dev/null | tail -n +2; echo '<<gpu>>'; nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; true"; // true: no nvidia-smi must not fail the sample
+
+/** GPU memory and load from nvidia-smi's CSV (one line per card, MiB and %), summed; null with no card or no nvidia-smi. */
+// shortcut: NVIDIA only, AMD and Intel cards show nothing; add their tools when a machine has one.
+export function parseGpu(text = "") {
+  const rows = text.split("\n").map((l) => l.split(",").map((x) => Number(x.trim()))).filter((r) => r.length === 3 && r.every(Number.isFinite));
+  if (!rows.length) return null;
+  return { used: rows.reduce((a, r) => a + r[0], 0) * 1024 ** 2, total: rows.reduce((a, r) => a + r[1], 0) * 1024 ** 2, util: Math.max(...rows.map((r) => r[2])) };
+}
 
 /** Parses SAMPLE_SCRIPT output into { procs: Map<pid, proc>, sys: { memTotal, memAvail, cores } }. */
 export function parseSample(text) {
@@ -17,7 +26,17 @@ export function parseSample(text) {
     const m = /^\/proc\/(\d+)\/cgroup:0::.*\/([^/]+)$/.exec(line);
     if (m) units.set(Number(m[1]), m[2]);
   }
-  const [psPart = "", sysPart = ""] = rest.split(/^<<sys>>$/m);
+  const [psPart = "", sysAll = ""] = rest.split(/^<<sys>>$/m);
+  const [sysPart = "", dfAll = ""] = sysAll.split(/^<<df>>$/m);
+  const [dfPart = "", gpuPart = ""] = dfAll.split(/^<<gpu>>$/m);
+  // df -kP: filesystem, 1K blocks, used, available, capacity, mount. / and /home are often one filesystem: keep it once.
+  const disks = [], seenFs = new Set();
+  for (const line of dfPart.split("\n")) {
+    const c = line.trim().split(/\s+/);
+    if (c.length < 6 || seenFs.has(c[0]) || !Number(c[1])) continue;
+    seenFs.add(c[0]);
+    disks.push({ name: c[5], total: Number(c[1]) * 1024, free: Number(c[3]) * 1024 });
+  }
   const sysLines = sysPart.trim().split("\n");
   const kb = (name) => Number(/(\d+)/.exec(sysLines.find((l) => l.startsWith(name)) ?? "")?.[1] ?? 0) * 1024;
   const nums = sysLines.filter((l) => /^\d+$/.test(l.trim())).map(Number);
@@ -49,14 +68,16 @@ export function parseSample(text) {
       args: args.get(pid) ?? "",
     });
   }
-  return { procs, sys: { memTotal: kb("MemTotal"), memAvail: kb("MemAvailable"), cores, hz, uid } };
+  return { procs, sys: { memTotal: kb("MemTotal"), memAvail: kb("MemAvailable"), cores, hz, uid, disks, gpu: parseGpu(gpuPart) } };
 }
 
 /** Windows has no /proc: one Windows PowerShell call gives every process as [pid, ppid, name, cmdline, rss, cpu100ns, threads, ageS, mine]. */
 export const WIN_SAMPLE_SCRIPT =
   "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $now=Get-Date; " +
   "$os=Get-CimInstance Win32_OperatingSystem; $me=(Get-Process -Id $PID).SessionId; " +
-  "@{ sys=@{ memTotal=[double]$os.TotalVisibleMemorySize*1024; memAvail=[double]$os.FreePhysicalMemory*1024; cores=[Environment]::ProcessorCount }; " +
+  "@{ sys=@{ memTotal=[double]$os.TotalVisibleMemorySize*1024; memAvail=[double]$os.FreePhysicalMemory*1024; cores=[Environment]::ProcessorCount; " +
+  "disks=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { ,@($_.DeviceID, [double]$_.Size, [double]$_.FreeSpace) }); " +
+  "gpu=$(try { (nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>$null) -join [char]10 } catch { '' }) }; " +
   "procs=@(Get-CimInstance Win32_Process | ForEach-Object { ,@($_.ProcessId, $_.ParentProcessId, $_.Name, $_.CommandLine, [double]$_.WorkingSetSize, " +
   "[double]($_.KernelModeTime + $_.UserModeTime), $_.ThreadCount, $(if ($_.CreationDate) { ($now - $_.CreationDate).TotalSeconds } else { 0 }), ($_.SessionId -eq $me)) }) } " +
   "| ConvertTo-Json -Compress -Depth 4";
@@ -73,7 +94,9 @@ export function parseWindowsSample(text) {
     const args = (cmd ?? "").replace(/"/g, "").replace(/\\/g, "/").replace(/\.exe\b/gi, "");
     procs.set(pid, { pid, comm: exe(name ?? ""), ppid, ticks, threads, ageS: Math.max(0, ageS), mine: Boolean(mine), unit: "", rss, args });
   }
-  return { procs, sys: { memTotal: sys.memTotal ?? 0, memAvail: sys.memAvail ?? 0, cores: sys.cores ?? 1, hz: 1e7, uid: -1 } };
+  const d = sys.disks ?? [];
+  const disks = (Array.isArray(d[0]) ? d : d.length ? [d] : []).filter((r) => r[1] > 0).map(([name, total, free]) => ({ name, total, free }));
+  return { procs, sys: { memTotal: sys.memTotal ?? 0, memAvail: sys.memAvail ?? 0, cores: sys.cores ?? 1, hz: 1e7, uid: -1, disks, gpu: parseGpu(sys.gpu ?? "") } };
 }
 
 /** Live CPU % of one core per pid, from two samples' tick counts. A pid not in `prev` (new, or first look) gets 0. */
@@ -143,6 +166,31 @@ export function bytes(n) {
   if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
   if (n >= 1024 ** 2) return `${Math.round(n / 1024 ** 2)} MB`;
   return `${Math.round(n / 1024)} KB`;
+}
+
+/** Disk and GPU for a machine's line: the system disk's free space, any other disk under 10% free, then GPU memory. */
+export function extras(sys) {
+  const disks = sys?.disks ?? [];
+  const main = disks.find((d) => d.name === "C:" || d.name === "/") ?? disks[0];
+  const low = disks.filter((d) => d !== main && d.free / d.total < 0.1);
+  return [
+    ...(main ? [main, ...low] : []).map((d) => `${d.name} ${bytes(d.free)} free`),
+    sys?.gpu ? `GPU ${bytes(sys.gpu.used)} of ${bytes(sys.gpu.total)} · ${Math.round(sys.gpu.util)}%` : "",
+  ].filter(Boolean).join(" · ");
+}
+
+/** The command that ends one process: [program, args]. Null for the pids no one should end (the kernel, init, Windows System). */
+export const killCommand = (pid, win) => (!Number.isInteger(pid) || pid <= 4 ? null : win ? ["taskkill", ["/PID", String(pid), "/F"]] : ["kill", [String(pid)]]);
+
+/** The `n` heaviest single processes anywhere in the tree by "mem" or "cpu" (their own figures, not their children's), with their machine's label. */
+export function topProcs(tree, key = "mem", n = 5) {
+  const out = [];
+  const walk = (node, machine) => {
+    if (node.kind === "proc") out.push({ node, machine, value: node.own?.[key] ?? node[key] });
+    for (const c of node.children ?? []) walk(c, node.kind === "machine" ? node.label : machine);
+  };
+  for (const t of tree) walk(t, null);
+  return out.sort((a, b) => b.value - a.value).slice(0, n);
 }
 
 /** "3d", "5h", "12m": how long a process has run. */
