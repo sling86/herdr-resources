@@ -431,7 +431,10 @@ export default class Resources extends View {
           .child(div().truncate().text_size(12).text_color(t.foreground).when(strong, (el) => el.font_semibold()).child(n.label))
           .when(Boolean(n.status) && n.status !== "idle", (el) => el.child(n.status === "working"
             ? svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900)
-            : div().size(6).rounded(3).flex_none().bg(t[n.status] ?? t.dim))))
+            : div().size(6).rounded(3).flex_none().bg(t[n.status] ?? t.dim)))
+          // How many agents sit under the row (a lone agent's own row needs no "1").
+          .when(n.agents > (n.kind === "term" ? 1 : 0), (el) => el.child(div().id(`ag-${n.id}`).flex_none().px(5).h(15).flex().items_center().rounded(7).bg(t.raised).text_size(9.5).text_color(n.busy ? t.working : t.muted)
+            .tooltip(`${n.agents} agent${n.agents === 1 ? "" : "s"}, ${n.busy} working`).child(n.busy ? `${n.busy}/${n.agents}` : String(n.agents)))))
         .when(Boolean(sub), (el) => el.child(div().truncate().text_size(10).text_color(t.dim).child(sub))))
       .when(n.kind === "machine" && Boolean(at.hist?.length), (el) => el.child(v_flex().id(`hist-${n.id}`).flex_none().gap(1).tooltip("Memory (top) and CPU (bottom) over the last few minutes")
         .child(this.spark(at.hist, "mem", t.accent, t)).child(this.spark(at.hist, "cpu", t.working, t))))

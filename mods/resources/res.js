@@ -332,7 +332,8 @@ export function childrenOf(procs) {
 }
 
 const byMem = (a, b) => b.mem - a.mem || a.label.localeCompare(b.label);
-const total = (nodes) => nodes.reduce((acc, n) => ({ mem: acc.mem + n.mem, cpu: acc.cpu + n.cpu, io: acc.io + (n.io ?? 0) }), { mem: 0, cpu: 0, io: 0 });
+// `agents`: agent terminals at or under the node; `busy`: those of them working right now.
+const total = (nodes) => nodes.reduce((acc, n) => ({ mem: acc.mem + n.mem, cpu: acc.cpu + n.cpu, io: acc.io + (n.io ?? 0), agents: acc.agents + (n.agents ?? 0), busy: acc.busy + (n.busy ?? 0) }), { mem: 0, cpu: 0, io: 0, agents: 0, busy: 0 });
 
 /** The machine an hc address is on ("tm-work/t7" -> "tm-work"), null for this computer. */
 export const machineOf = (address) => (address.includes("/") ? address.slice(0, address.indexOf("/")) : null);
@@ -441,11 +442,12 @@ function sessionTree(terminals, procs, cpu, spaces, now, machine) {
     const ageS = t.created_ms ? Math.max(0, (now - t.created_ms) / 1000) : proc.ageS;
     const branch = t.labels?.["wtree.branch"];
     const children = [proc, ...workers.map(node).sort(byMem)];
+    const sum = total(children);
     return {
       id: `term:${t.address}`, kind: "term", address: t.address, program: t.program ?? null, status: t.status ?? null,
       label: t.name || t.program?.name || t.address, ageS, args: t.labels?.where ?? t.where ?? "",
       sub: [t.address, t.turn ? `${t.turn} turns` : "", branch ?? t.labels?.where ?? t.where].filter(Boolean).join(" · "),
-      paneless: !t.labels?.["herdr.space"], ...total(children), children,
+      paneless: !t.labels?.["herdr.space"], ...sum, agents: sum.agents + (t.agent ? 1 : 0), busy: sum.busy + (t.agent && t.status === "working" ? 1 : 0), children,
     };
   };
   const bySpace = new Map();
