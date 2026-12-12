@@ -333,11 +333,13 @@ export default class Resources extends View {
     // The trees are built when a sample lands; this only joins them.
     if (this.builtSeq !== this.seq) {
       // With ssh machines about, each machine is a parent row; alone, this computer's rows stay at the top level.
-      const used = (sys, cpu) => [`${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}% of ${sys.cores} cores`, extras(sys)].filter(Boolean).join(" · ");
+      // Short, so disk and GPU still fit a narrow panel; the row's tooltip has the whole line.
+      const used = (sys, cpu) => [`${bytes(sys.memTotal - sys.memAvail)} of ${bytes(sys.memTotal)} · CPU ${Math.round(machineCpu(cpu, sys.cores))}%`, extras(sys), `${sys.cores} cores`].filter(Boolean).join(" · ");
       this.full = this.far.size === 0 ? this.tree ?? [] : byMachine([
         { name: null, label: "This computer", sub: this.sample ? used(this.sample.sys, this.cpu) : this.error ?? "reading…", tree: this.tree ?? [] },
         ...[...this.far].map(([name, m]) => ({ name, label: name, sub: m.error ?? (m.sample ? used(m.sample.sys, m.cpu) : "reading…"), tree: m.tree ?? [] })),
       ]);
+      for (const n of this.full) if (n.kind === "machine") n.args = n.sub;
       this.builtSeq = this.seq;
       this.viewKey = null;
     }
