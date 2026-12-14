@@ -8,8 +8,9 @@ const SYS_SCRIPT =
   "echo '<<gpu>>'; nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null; true";
 
 /** The one shell command a refresh runs: every process's stat line, then pid + full command line, then the machine's figures. */
+// Git for Windows puts sh on PATH, and its fake /proc lists only its own processes: refuse it so the caller uses PowerShell.
 export const SAMPLE_SCRIPT =
-  "cat /proc/[0-9]*/stat 2>/dev/null; echo '<<cg>>'; grep -H '' /proc/[0-9]*/cgroup 2>/dev/null; echo '<<io>>'; grep -HE '^(read|write)_bytes' /proc/[0-9]*/io 2>/dev/null; echo '<<ps>>'; ps -eo pid=,uid=,args=; echo '<<sys>>'; " + SYS_SCRIPT;
+  "case $(uname -s) in MINGW*|MSYS*|CYGWIN*) exit 1;; esac; cat /proc/[0-9]*/stat 2>/dev/null; echo '<<cg>>'; grep -H '' /proc/[0-9]*/cgroup 2>/dev/null; echo '<<io>>'; grep -HE '^(read|write)_bytes' /proc/[0-9]*/io 2>/dev/null; echo '<<ps>>'; ps -eo pid=,uid=,args=; echo '<<sys>>'; " + SYS_SCRIPT;
 
 
 /** GPU memory and load from nvidia-smi's CSV (one line per card, MiB and %), summed; null with no card or no nvidia-smi. */
