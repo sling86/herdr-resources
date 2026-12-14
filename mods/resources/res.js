@@ -129,6 +129,14 @@ export function parseWindowsSample(text) {
     const args = (cmd ?? "").replace(/"/g, "").replace(/\\/g, "/").replace(/\.exe\b/gi, "");
     procs.set(pid, { pid, comm: exe(name ?? ""), ppid, ticks, threads, ageS: Math.max(0, ageS), mine: Boolean(mine), unit: "", rss, args, ioBytes: ioBytes ?? undefined });
   }
+  // Windows never hands an orphan to pid 1: its ppid stays dead, or is reused by a younger process.
+  // A dev tool whose parent is a system svchost was started by a Windows service (most likely Task Scheduler):
+  // the nearest thing to a systemd unit. shortcut: svchost hides which service it runs from a non-admin read.
+  for (const p of procs.values()) {
+    const parent = procs.get(p.ppid);
+    if (!parent || parent.ageS < p.ageS) p.orphan = true;
+    else if (/^svchost$/i.test(parent.comm) && !parent.mine) p.unit = WIN_SERVICE;
+  }
   const d = sys.disks ?? [];
   const disks = (Array.isArray(d[0]) ? d : d.length ? [d] : []).filter((r) => r[1] > 0).map(([name, total, free]) => ({ name, total, free }));
   return { procs, sys: { memTotal: sys.memTotal ?? 0, memAvail: sys.memAvail ?? 0, cores: sys.cores ?? 1, hz: 1e7, uid: -1, disks, gpu: parseGpu(sys.gpu ?? ""), net: Array.isArray(sys.net) ? { rx: sys.net[0], tx: sys.net[1] } : null } };
@@ -191,6 +199,8 @@ export function kindOf(comm, args = "") {
   const words = args.split(/\s+/).filter(Boolean);
   const exe = (words[0] ?? "").split("/").pop() ?? "";
   if (key === "node" || key === "bun") key = exe === "bun" || exe === "node" ? exe : key;
+  // The Claude desktop app's exe is also "claude"; it is an app, not Claude Code, so never dev tooling.
+  if (/\/AnthropicClaude\//.test(words[0] ?? "")) return { key: "claude-desktop", type: "claude-desktop", label: "Claude desktop" };
   if (key === "claude" || exe === "claude") return { key: "claude", type: "claude", label: "Claude Code" };
   if (key === "codex" || exe === "codex") return { key: "codex", type: "codex", label: "Codex" };
   if (SHELLS.has(key)) {
@@ -294,10 +304,11 @@ export const age = (s) => (s >= 86400 ? `${Math.floor(s / 86400)}d` : s >= 3600 
 const DEV = new Set(["node", "bun", "bunx", "deno", "npm", "npx", "pnpm", "python", "uv", "uvx", "claude", "codex", "tsc", "go", "cargo", "java"]);
 
 /** A systemd service of its own, as opposed to herdr-core's hold units (hc-hold-*), where escaped terminal processes land. */
-const isService = (unit) => unit.endsWith(".service") && !unit.startsWith("hc-hold-") && !/^user@\d+\.service$/.test(unit);
+const WIN_SERVICE = "Windows service";
+const isService = (unit) => unit === WIN_SERVICE || unit.endsWith(".service") && !unit.startsWith("hc-hold-") && !/^user@\d+\.service$/.test(unit);
 
 /**
- * Processes of yours whose parent has gone (adopted by pid 1 or a systemd manager) and that are dev tooling.
+ * Processes of yours whose parent has gone (adopted by pid 1 or a systemd manager; on Windows, a dead or reused ppid) and that are dev tooling.
  * Two groups: Services (each runs as its own systemd unit, so it's meant to) and Detached (escaped a terminal:
  * dev servers, MCPs, daemons and stopped workers nobody ended). Shown with their age, never killed.
  */
@@ -305,7 +316,7 @@ export function detached(procs, cpu, inTerminals) {
   const reapers = new Set([1, ...[...procs.values()].filter((p) => p.comm === "systemd").map((p) => p.pid)]);
   const kids = childrenOf(procs);
   const roots = [...procs.values()].filter((p) => {
-    if (!p.mine || !reapers.has(p.ppid) || inTerminals.has(p.pid)) return false;
+    if (!p.mine || !(reapers.has(p.ppid) || p.orphan || p.unit === WIN_SERVICE) || inTerminals.has(p.pid)) return false;
     const k = kindOf(p.comm, p.args);
     return k.type === "mcp" || DEV.has(k.key);
   });
@@ -317,7 +328,7 @@ export function detached(procs, cpu, inTerminals) {
     return nodes.length ? { id, kind: "space", label, sub, status: null, ...total(nodes), children: nodes.sort(byMem) } : null;
   };
   return [
-    group("space:services", "Services", "systemd user services", roots.filter((p) => isService(p.unit))),
+    group("space:services", "Services", "systemd user services or Windows services", roots.filter((p) => isService(p.unit))),
     group("space:detached", "Detached", "parent gone · not in any terminal", roots.filter((p) => !isService(p.unit))),
   ].filter(Boolean);
 }
